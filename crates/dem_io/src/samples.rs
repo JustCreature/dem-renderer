@@ -110,3 +110,39 @@ pub(crate) fn samples_to_f32(decoded: DecodingResult) -> Result<Vec<f32>, DemErr
         _ => return Err("unsupported elevation sample format".into()),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_sample_kind_decodes_in_both_byte_orders() {
+        use SampleByteOrder::{BigEndian, LittleEndian};
+        let cases: [(SampleKind, Vec<u8>, f32); 6] = [
+            (SampleKind::I16, (-430i16).to_le_bytes().to_vec(), -430.0),
+            (SampleKind::U16, 40_000u16.to_le_bytes().to_vec(), 40_000.0),
+            (SampleKind::I32, (-5i32).to_le_bytes().to_vec(), -5.0),
+            (SampleKind::U32, 8_848u32.to_le_bytes().to_vec(), 8_848.0),
+            (SampleKind::F32, 3_258.5f32.to_le_bytes().to_vec(), 3_258.5),
+            (SampleKind::F64, 3_258.5f64.to_le_bytes().to_vec(), 3_258.5),
+        ];
+        for (kind, le, want) in cases {
+            assert_eq!(le.len(), kind.bytes(), "{kind:?}");
+            assert_eq!(kind.decode(&le, LittleEndian), want, "{kind:?}");
+            let be: Vec<u8> = le.into_iter().rev().collect();
+            assert_eq!(kind.decode(&be, BigEndian), want, "{kind:?} big-endian");
+        }
+    }
+
+    #[test]
+    fn decoded_images_become_f32() {
+        let ok = |d| samples_to_f32(d).unwrap();
+        assert_eq!(ok(DecodingResult::I16(vec![-430, 0])), [-430.0, 0.0]);
+        assert_eq!(ok(DecodingResult::U16(vec![40_000])), [40_000.0]);
+        assert_eq!(ok(DecodingResult::I32(vec![-5])), [-5.0]);
+        assert_eq!(ok(DecodingResult::U32(vec![8_848])), [8_848.0]);
+        assert_eq!(ok(DecodingResult::F32(vec![1.5])), [1.5]);
+        assert_eq!(ok(DecodingResult::F64(vec![1.5])), [1.5]);
+        assert!(samples_to_f32(DecodingResult::U8(vec![1])).is_err());
+    }
+}

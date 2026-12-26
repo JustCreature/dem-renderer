@@ -357,3 +357,69 @@ pub(crate) fn prepare_scene_with_ctx(
         cache_path,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launcher::config::{DemoViewConfig, VramBudget};
+    use std::path::PathBuf;
+
+    /// `None` on machines without a GPU adapter, where `GpuContext::new` panics.
+    fn gpu() -> Option<GpuContext> {
+        std::panic::catch_unwind(GpuContext::new).ok()
+    }
+
+    fn load(ctx: &GpuContext, path: &Path) -> Result<crate::viewer::PreparedScene, String> {
+        prepare_scene_with_ctx(
+            ctx.clone(),
+            path,
+            64,
+            64,
+            47.7,
+            13.35,
+            VramBudget::Low,
+            |_, _| {},
+        )
+    }
+
+    /// The loading thread used to panic on these, which hung or crashed the launcher.
+    #[test]
+    fn files_that_cannot_be_loaded_are_errors_that_name_the_file() {
+        let Some(ctx) = gpu() else {
+            eprintln!("no GPU adapter — skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("dem_renderer_load_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.tif");
+        let not_a_tiff = dir.join("not_a_tiff.tif");
+        std::fs::write(&not_a_tiff, b"hello").unwrap();
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("crates/dem_io/tests/fixtures/austria_dgm_5m_lambert.tif");
+        let bytes = std::fs::read(fixture).unwrap();
+        // Loading writes an overview cache next to the tile, so work on a copy.
+        let intact = dir.join("intact.tif");
+        std::fs::write(&intact, &bytes).unwrap();
+        // Cut off in the middle: the CRS is still readable, the pixels are not.
+        let cut_off = dir.join("cut_off.tif");
+        std::fs::write(&cut_off, &bytes[..bytes.len() / 2]).unwrap();
+
+        for path in [&missing, &not_a_tiff, &cut_off] {
+            let err = load(&ctx, path).err().expect("must not load");
+            assert!(err.contains(path.to_str().unwrap()), "got: {err}");
+        }
+
+        let demo = DemoViewConfig {
+            base_tile_paths: vec![missing.clone()],
+            ..DemoViewConfig::default()
+        };
+        let err = prepare_demo_scene_with_ctx(ctx.clone(), &demo, 64, 64, |_, _| {})
+            .err()
+            .expect("must not load");
+        assert!(err.contains("missing.tif"), "got: {err}");
+
+        assert!(load(&ctx, &intact).is_ok(), "the intact tile loads");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
