@@ -6,10 +6,9 @@
 //! behind the [`platform::TileSource`] / [`platform::Spawner`] traits; native
 //! implementations are provided under `#[cfg(not(target_arch = "wasm32"))]`.
 
-mod consts;
-
 pub mod app;
 pub mod camera;
+pub mod consts;
 pub mod geo;
 pub mod hud;
 pub mod platform;
@@ -30,7 +29,7 @@ pub use geo::{latlon_to_tile_metres, sun_position};
 pub use scene_build::{INIT_SIM_DAY, INIT_SIM_HOUR, compute_ao_cropped};
 pub use tiers::{
     AO_DRIFT_THRESHOLD_M, AO_RADIUS_M, StreamingTier, TierData, TierRadii, cap_to_gpu_limit,
-    cross_crs_world_origin, cross_crs_world_origin_and_extent, select_ifd, tier_radii,
+    cross_crs_world_origin, cross_crs_world_origin_and_extent, ortho_radii, select_ifd, tier_radii,
 };
 pub use tile_index::{TileEntry, TileIndex, tiles_overlapping_wgs84};
 

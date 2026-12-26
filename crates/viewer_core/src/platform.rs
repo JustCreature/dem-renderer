@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use dem_io::Heightmap;
+use dem_io::{ColorWindow, Heightmap};
 
 /// Reads DEM windows for the streaming tier workers.
 ///
@@ -37,6 +37,28 @@ pub trait TileSource: Send + Sync {
 
     /// Pixel scale of each overview (IFD) level, finest first.
     fn ifd_scales(&self, key: &Path) -> Result<Vec<f64>, String>;
+
+    /// `(ifd, pixel scale)` of each overview level of an orthophoto or land-cover
+    /// mosaic, finest first, without its transparency-mask IFDs.
+    ///
+    /// Only needed by sources that offer such mosaics, like `read_color_window`.
+    fn overview_levels(&self, _key: &Path) -> Result<Vec<(usize, f64)>, String> {
+        Err("this tile source has no colour mosaics".to_string())
+    }
+
+    /// Extract an RGBA albedo window (orthophoto colour, land-cover code in alpha)
+    /// around `centre_crs`, given in the orthophoto's CRS.
+    fn read_color_window(
+        &self,
+        _rgb_key: &Path,
+        _landcover_key: Option<&Path>,
+        _centre_crs: (f64, f64),
+        _radius_m: f64,
+        _rgb_ifd: usize,
+        _landcover_ifd: Option<usize>,
+    ) -> Result<ColorWindow, String> {
+        Err("this tile source has no colour mosaics".to_string())
+    }
 }
 
 /// Runs a job off the main thread. Replaces the direct `std::thread::spawn`

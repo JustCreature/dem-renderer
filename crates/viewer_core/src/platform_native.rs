@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dem_io::{Heightmap, extract_window};
+use dem_io::{ColorWindow, Heightmap, extract_window};
 
 use crate::platform::{Spawner, TileSource};
 use crate::tile_index::{TileEntry, TileIndex};
@@ -34,6 +34,30 @@ impl TileSource for NativeTileSource {
 
     fn ifd_scales(&self, key: &Path) -> Result<Vec<f64>, String> {
         dem_io::ifd_scales(key).map_err(|e| e.to_string())
+    }
+
+    fn overview_levels(&self, key: &Path) -> Result<Vec<(usize, f64)>, String> {
+        dem_io::ifd_overview_levels(key).map_err(|e| e.to_string())
+    }
+
+    fn read_color_window(
+        &self,
+        rgb_key: &Path,
+        landcover_key: Option<&Path>,
+        centre_crs: (f64, f64),
+        radius_m: f64,
+        rgb_ifd: usize,
+        landcover_ifd: Option<usize>,
+    ) -> Result<ColorWindow, String> {
+        dem_io::extract_color_window(
+            rgb_key,
+            landcover_key,
+            centre_crs,
+            radius_m,
+            rgb_ifd,
+            landcover_ifd,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 

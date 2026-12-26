@@ -41,7 +41,12 @@ impl FlyCamera {
 
     /// Movement speed in metres/second for the current boost state.
     pub fn speed(&self) -> f32 {
-        BASE_SPEED_M_PER_S * if self.speed_boost { BOOST_MULTIPLIER } else { 1.0 }
+        BASE_SPEED_M_PER_S
+            * if self.speed_boost {
+                BOOST_MULTIPLIER
+            } else {
+                1.0
+            }
     }
 
     /// Apply WASD horizontal movement (from yaw only) and Space/Alt vertical
@@ -73,7 +78,8 @@ impl FlyCamera {
         if self.keys_held.contains(&KeyCode::Space) {
             self.pos[2] += speed * dt;
         }
-        if self.keys_held.contains(&KeyCode::AltLeft) || self.keys_held.contains(&KeyCode::SuperLeft)
+        if self.keys_held.contains(&KeyCode::AltLeft)
+            || self.keys_held.contains(&KeyCode::SuperLeft)
         {
             self.pos[2] -= speed * dt;
         }
@@ -132,7 +138,10 @@ mod tests {
         // At yaw 0, forward_h = [0, -1, 0]; one second at 500 m/s moves -500 on y.
         assert!((cam.pos[1] - (100.0 - 500.0)).abs() < 1e-3);
         assert!((cam.pos[0] - 100.0).abs() < 1e-3, "no x drift at yaw 0");
-        assert!((cam.pos[2] - 10.0).abs() < 1e-3, "pitch must not affect WASD");
+        assert!(
+            (cam.pos[2] - 10.0).abs() < 1e-3,
+            "pitch must not affect WASD"
+        );
     }
 
     #[test]
