@@ -28,6 +28,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::WindowEvent,
+    event_loop::ControlFlow,
     keyboard::KeyCode,
     window::{Window, WindowAttributes},
 };
@@ -37,9 +38,14 @@ use crate::viewer::hud_renderer::HudRenderer;
 use self::geo::{latlon_to_tile_metres, sun_position};
 use self::scene_init::{INIT_SIM_DAY, INIT_SIM_HOUR, compute_ao_cropped};
 use self::tiers::{
-    AO_DRIFT_THRESHOLD_M, BevBaseState, TierRadii, cross_crs_world_origin_and_extent, tier_radii,
+    AO_DRIFT_THRESHOLD_M, BevBaseState, TierRadii, base_drift_threshold_deg,
+    cross_crs_world_origin_and_extent, ortho_radii, tier_radii,
 };
-use crate::consts::{GPU_SAFE_PX, M_PER_DEG};
+use crate::consts::GPU_SAFE_PX;
+
+/// Pause before the next attempt when a frame could not be shown. Without a `present()`
+/// nothing paces the loop, so redrawing at once would spin a hidden window at 100 % CPU.
+const SKIPPED_FRAME_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub(crate) struct Viewer {
     scene: Option<GpuScene>,
@@ -111,6 +117,12 @@ pub(crate) struct Viewer {
     /// banner silent). Drives the red "OOM prevented" warning in the HUD.
     fine_disabled_by_oom: bool,
     align_mode_viz: bool, // V key: show all 3 tiers as separate colored surfaces
+    /// T key: drape the streamed orthophoto albedo over the terrain. Harmless
+    /// when no ortho window is loaded — the shader skips draping while both
+    /// ortho extents are 0.
+    ortho_enabled: bool,
+    /// When to try again after a frame that could not be shown (`None` = last one was).
+    redraw_retry_at: Option<std::time::Instant>,
 }
 
 impl ApplicationHandler for Viewer {
@@ -442,27 +454,29 @@ impl ApplicationHandler for Viewer {
                             scene.update_shadow(&data.shadow);
                             // The fine-tier origins are offsets relative to the base heightmap origin.
                             // After a base reload the origin shifts, so the old offsets are wrong —
-                            // hide both fine tiers until their workers deliver fresh windows.
+                            // hide both fine tiers (and both ortho windows, whose origins are
+                            // base-relative too) until their workers deliver fresh windows.
                             scene.set_hm5m_inactive();
                             scene.set_hm1m_inactive();
+                            scene.set_ortho_fine_inactive();
+                            scene.set_ortho_close_inactive();
                         }
                         self.hm = data.hm;
                         // Recalibrate drift threshold to match the actual loaded window.
-                        let new_half_m = (self.hm.cols as f64 * self.hm.dx_meters)
-                            .min(self.hm.rows as f64 * self.hm.dy_meters)
-                            * 0.5;
-                        let new_thresh = self.tier_radii.base_drift_m.min(new_half_m * 0.5);
-                        // Geographic base tracks position in degrees; convert the metre threshold.
-                        let new_thresh_unit = if dem_io::crs::is_geographic(&self.hm.crs_proj4) {
-                            new_thresh / M_PER_DEG
-                        } else {
-                            new_thresh
-                        };
-                        bev_base.base.update_threshold(new_thresh_unit);
+                        bev_base.base.update_threshold(base_drift_threshold_deg(
+                            &self.hm,
+                            self.tier_radii.base_drift_m,
+                        ));
                         // close and fine tier offsets were relative to the old base origin — must reload
                         bev_base.close.invalidate();
                         if let Some(ref mut fine) = bev_base.fine {
                             fine.invalidate();
+                        }
+                        if let Some(ref mut cf) = bev_base.color_fine {
+                            cf.invalidate();
+                        }
+                        if let Some(ref mut cc) = bev_base.color_close {
+                            cc.invalidate();
                         }
                         // Respawn shadow worker with updated heightmap.
                         let (new_tx, new_worker_rx) = mpsc::sync_channel::<(f32, f32)>(1);
@@ -580,17 +594,87 @@ impl ApplicationHandler for Viewer {
                             }
                         }
                     }
+
+                    // ── ortho albedo windows (fine + close) ──
+                    // Same drift/trigger discipline as the height tiers; the
+                    // upload is a texture write (+ reallocation only on size
+                    // change), so the main-thread cost matches the other tiers.
+                    if let Some(ref mut cf) = bev_base.color_fine {
+                        if let Some(data) = cf.try_recv() {
+                            let (ox, oy, ex, ey, rot) =
+                                cross_crs_world_origin_and_extent(&data.window.georef, &self.hm);
+                            self.scene.as_mut().unwrap().upload_ortho_fine(
+                                ox,
+                                oy,
+                                rot,
+                                ex,
+                                ey,
+                                data.window.georef.cols as u32,
+                                data.window.georef.rows as u32,
+                                &data.window.rgba,
+                                &data.mips,
+                            );
+                            println!(
+                                "ortho fine updated: {}×{} at {:.1}m/px",
+                                data.window.georef.cols,
+                                data.window.georef.rows,
+                                data.window.georef.dx_meters
+                            );
+                        }
+                        if detail_allowed && !cf.computing {
+                            let (lat, lon) = cam_wgs84(self.cam_pos, &self.hm);
+                            if cf.needs_reload(lat, lon) && cf.try_trigger(lat, lon) {
+                                println!(
+                                    "ortho fine reload triggered at lat={lat:.4} lon={lon:.4}"
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ref mut cc) = bev_base.color_close {
+                        if let Some(data) = cc.try_recv() {
+                            let (ox, oy, ex, ey, rot) =
+                                cross_crs_world_origin_and_extent(&data.window.georef, &self.hm);
+                            self.scene.as_mut().unwrap().upload_ortho_close(
+                                ox,
+                                oy,
+                                rot,
+                                ex,
+                                ey,
+                                data.window.georef.cols as u32,
+                                data.window.georef.rows as u32,
+                                &data.window.rgba,
+                                &data.mips,
+                            );
+                            println!(
+                                "ortho close updated: {}×{} at {:.1}m/px",
+                                data.window.georef.cols,
+                                data.window.georef.rows,
+                                data.window.georef.dx_meters
+                            );
+                        }
+                        if detail_allowed && !cc.computing {
+                            let (lat, lon) = cam_wgs84(self.cam_pos, &self.hm);
+                            if cc.needs_reload(lat, lon) && cc.try_trigger(lat, lon) {
+                                println!(
+                                    "ortho close reload triggered at lat={lat:.4} lon={lon:.4}"
+                                );
+                            }
+                        }
+                    }
                 }
 
                 let surface: &wgpu::Surface =
                     self.surface.as_ref().expect("no surface for window event");
-                let scene: &GpuScene = self.scene.as_ref().expect("no scene for window event");
-                let ctx: &GpuContext = scene.get_gpu_ctx();
                 let surface_texture = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t) => t,
                     wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-                    _ => return, // Timeout or occluded — skip this frame
+                    skipped => {
+                        self.recover_from_skipped_frame(&skipped);
+                        return;
+                    }
                 };
+                let scene: &GpuScene = self.scene.as_ref().expect("no scene for window event");
+                let ctx: &GpuContext = scene.get_gpu_ctx();
 
                 let mut encoder =
                     ctx.device
@@ -616,6 +700,7 @@ impl ApplicationHandler for Viewer {
                     self.lod_mode,
                     self.smooth_radius_m,
                     self.align_mode_viz as u32,
+                    self.ortho_enabled as u32,
                 );
                 let output_buf: &wgpu::Buffer = scene.get_output_buffer();
 
@@ -750,6 +835,16 @@ impl ApplicationHandler for Viewer {
                         self.smooth_radius_m = presets[(cur + 1) % presets.len()];
                         return;
                     }
+                    // Toggle the streamed orthophoto albedo drape. The shader
+                    // falls back to the procedural elevation ramp when off.
+                    if kc == KeyCode::KeyT && event.state == winit::event::ElementState::Pressed {
+                        self.ortho_enabled = !self.ortho_enabled;
+                        eprintln!(
+                            "ortho albedo: {}",
+                            if self.ortho_enabled { "on" } else { "off" }
+                        );
+                        return;
+                    }
                     // Debug: force close + fine tier reloads on the next frame.
                     // Used to repro tier-swap memory peaks without flying.
                     if kc == KeyCode::KeyR && event.state == winit::event::ElementState::Pressed {
@@ -758,7 +853,13 @@ impl ApplicationHandler for Viewer {
                             if let Some(ref mut fine) = bev_base.fine {
                                 fine.invalidate();
                             }
-                            eprintln!("[vram] debug: close + fine tiers invalidated (R)");
+                            if let Some(ref mut cf) = bev_base.color_fine {
+                                cf.invalidate();
+                            }
+                            if let Some(ref mut cc) = bev_base.color_close {
+                                cc.invalidate();
+                            }
+                            eprintln!("[vram] debug: close + fine + ortho tiers invalidated (R)");
                         }
                         return;
                     }
@@ -876,6 +977,21 @@ impl ApplicationHandler for Viewer {
             self.pitch = self.pitch.clamp(-1.57, 1.57);
         }
     }
+
+    fn about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        let Some(retry_at) = self.redraw_retry_at else {
+            return;
+        };
+        if std::time::Instant::now() < retry_at {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(retry_at));
+            return;
+        }
+        self.redraw_retry_at = None;
+        event_loop.set_control_flow(ControlFlow::Wait);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
 }
 
 /// Convert tile-local camera position (metres from top-left) to WGS84 (lat, lon).
@@ -899,13 +1015,52 @@ fn cam_wgs84(cam_pos: [f32; 3], hm: &Heightmap) -> (f64, f64) {
 }
 
 impl Viewer {
+    /// Repair the surface if needed and schedule another attempt. Each frame requests the
+    /// next one at its end, so a frame that bails out early has to do it here — otherwise
+    /// the viewer stays frozen after its window was covered or minimised.
+    fn recover_from_skipped_frame(&mut self, status: &wgpu::CurrentSurfaceTexture) {
+        self.redraw_retry_at = Some(std::time::Instant::now() + SKIPPED_FRAME_RETRY);
+
+        let (Some(window), Some(scene), Some(config)) =
+            (&self.window, &self.scene, &self.surface_config)
+        else {
+            return;
+        };
+        // A minimised window has no area on some platforms; there is nothing to configure.
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
+        let ctx = scene.get_gpu_ctx();
+        match status {
+            wgpu::CurrentSurfaceTexture::Outdated => {}
+            wgpu::CurrentSurfaceTexture::Lost => {
+                match ctx.instance.create_surface(window.clone()) {
+                    Ok(surface) => self.surface = Some(surface),
+                    Err(e) => {
+                        eprintln!("[surface] could not recreate the lost surface: {e}");
+                        return;
+                    }
+                }
+            }
+            // Timeout or occluded: the surface is fine, only this frame was not.
+            _ => return,
+        }
+        if let Some(surface) = &self.surface {
+            surface.configure(&ctx.device, config);
+        }
+    }
+
     /// Poll the global OOM flag set by `device.on_uncaptured_error` and degrade
     /// the active tier set instead of letting the next allocation panic.
     ///
     /// Step-down order:
+    ///  0. Ortho albedo windows — cosmetic only, cheapest quality loss; both
+    ///     textures reclaimed via `set_ortho_*_inactive`.
     ///  1. Fine tier — disabled, GPU memory reclaimed via `set_hm1m_inactive`.
     ///  2. Close tier — disabled, GPU memory reclaimed via `set_hm5m_inactive`.
-    ///  3. If both already disabled and we still OOM, give up — the base tier
+    ///  3. If all already disabled and we still OOM, give up — the base tier
     ///     itself isn't safe to drop, so we let wgpu's default behaviour panic.
     fn poll_and_handle_oom(&mut self) {
         if !render_gpu::OOM_OBSERVED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -917,6 +1072,19 @@ impl Viewer {
         let Some(scene) = self.scene.as_mut() else {
             return;
         };
+
+        // Step 0: drop both ortho albedo windows — terrain geometry is intact,
+        // the shader falls back to the procedural ramp.
+        if let Some(ref mut bev_base) = self.bev_base
+            && (bev_base.color_fine.is_some() || bev_base.color_close.is_some())
+        {
+            eprintln!("[OOM #{count}] disabling ortho albedo windows — freeing both RGBA textures");
+            scene.set_ortho_fine_inactive();
+            scene.set_ortho_close_inactive();
+            bev_base.color_fine = None;
+            bev_base.color_close = None;
+            return;
+        }
 
         // Step 1: kill fine tier if it's still alive.
         if let Some(ref mut bev_base) = self.bev_base
@@ -1061,15 +1229,35 @@ impl Viewer {
             let fine_index = Arc::new(tile_index::build_tile_index(&dv.fine_tile_paths));
             let close_index = Arc::new(tile_index::build_tile_index(&dv.close_tile_paths));
             let base_index = Arc::new(tile_index::build_tile_index(&dv.base_tile_paths));
+            let surface_index = Arc::new(tile_index::build_tile_index(&dv.surface_tile_paths));
+            if !surface_index.is_empty() {
+                println!(
+                    "DSM surface overlay active ({} tile(s))",
+                    surface_index.len()
+                );
+            }
+            let ortho_index = Arc::new(tile_index::build_tile_index(&dv.ortho_tile_paths));
+            let lc_index = Arc::new(tile_index::build_tile_index(&dv.landcover_tile_paths));
+            if !ortho_index.is_empty() {
+                println!(
+                    "ortho albedo streaming active ({} mosaic(s), {} land-cover)",
+                    ortho_index.len(),
+                    lc_index.len()
+                );
+            }
             let (cam_lat_d, cam_lon_d) = (dv.camera_lat, dv.camera_lon);
             bev_base = Some(BevBaseState::new(
                 fine_index,
                 close_index,
                 base_index,
+                surface_index,
+                ortho_index,
+                lc_index,
                 cam_lat_d,
                 cam_lon_d,
                 lat_rad,
                 tier_radii,
+                ortho_radii(chosen_class),
                 &hm,
                 &mut scene,
             ));
@@ -1177,10 +1365,14 @@ impl Viewer {
                 fine_index,
                 close_index,
                 base_index,
+                Arc::new(vec![]), // single-file mode has no DSM surface overlay
+                Arc::new(vec![]), // …and no ortho albedo mosaics
+                Arc::new(vec![]),
                 CAM_LAT,
                 CAM_LON,
                 lat_rad,
                 tier_radii,
+                ortho_radii(chosen_class),
                 &hm,
                 &mut scene,
             ));
@@ -1239,6 +1431,8 @@ impl Viewer {
             close_tier_disabled: false,
             fine_disabled_by_oom: false,
             align_mode_viz: false,
+            ortho_enabled: true,
+            redraw_retry_at: None,
         }
     }
 }

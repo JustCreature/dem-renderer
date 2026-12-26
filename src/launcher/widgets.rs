@@ -43,7 +43,7 @@ pub fn menu_row(
     // top hairline
     painter.line_segment(
         [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0, HAIRLINE),
+        Stroke::new(1.0_f32, HAIRLINE),
     );
 
     let dim = !enabled;
@@ -156,7 +156,7 @@ pub fn choice_item(
 
     painter.line_segment(
         [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0, if checked { GREEN_CHECKED } else { HAIRLINE }),
+        Stroke::new(1.0_f32, if checked { GREEN_CHECKED } else { HAIRLINE }),
     );
 
     painter.text(
@@ -207,7 +207,7 @@ pub fn choice_item(
             egui::pos2(cx, cy),
             6.5,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 Color32::from_rgba_unmultiplied(
                     GREEN_CHECKED.r(),
                     GREEN_CHECKED.g(),
@@ -260,7 +260,7 @@ pub fn segmented_control(ui: &mut Ui, id: Id, options: &[&str], current: &mut u3
     painter.rect_stroke(
         outer,
         egui::CornerRadius::same(2),
-        Stroke::new(1.0, SEG_BORDER),
+        Stroke::new(1.0_f32, SEG_BORDER),
         egui::StrokeKind::Outside,
     );
 
@@ -287,7 +287,7 @@ pub fn segmented_control(ui: &mut Ui, id: Id, options: &[&str], current: &mut u3
         if i + 1 < options.len() {
             painter.line_segment(
                 [item_rect.right_top(), item_rect.right_bottom()],
-                Stroke::new(1.0, HAIRLINE),
+                Stroke::new(1.0_f32, HAIRLINE),
             );
         }
 
@@ -333,7 +333,7 @@ pub fn styled_checkbox(ui: &mut Ui, checked: &mut bool) -> bool {
     painter.rect_stroke(
         rect,
         egui::CornerRadius::same(0),
-        Stroke::new(1.0, border_color),
+        Stroke::new(1.0_f32, border_color),
         egui::StrokeKind::Inside,
     );
 
@@ -342,7 +342,7 @@ pub fn styled_checkbox(ui: &mut Ui, checked: &mut bool) -> bool {
         let p0 = rect.min + vec2(2.5, 8.0);
         let p1 = rect.min + vec2(6.0, 11.5);
         let p2 = rect.min + vec2(13.0, 3.5);
-        let stroke = Stroke::new(1.6, TEXT_PRIMARY);
+        let stroke = Stroke::new(1.6_f32, TEXT_PRIMARY);
         painter.line_segment([p0, p1], stroke);
         painter.line_segment([p1, p2], stroke);
     }
@@ -373,7 +373,7 @@ pub fn info_tooltip_button(ui: &mut Ui, id: Id, tooltip: &str) {
         TEXT_MUTED_55
     };
 
-    painter.circle_stroke(rect.center(), size * 0.5, Stroke::new(1.0, border_col));
+    painter.circle_stroke(rect.center(), size * 0.5, Stroke::new(1.0_f32, border_col));
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -413,7 +413,7 @@ pub fn info_tooltip_button(ui: &mut Ui, id: Id, tooltip: &str) {
         tip_painter.rect_stroke(
             tip_rect,
             egui::CornerRadius::same(4),
-            Stroke::new(1.0, HAIRLINE),
+            Stroke::new(1.0_f32, HAIRLINE),
             egui::StrokeKind::Outside,
         );
         tip_painter.galley(tip_rect.min + tip_padding, galley, Color32::WHITE);
@@ -458,7 +458,7 @@ pub fn dropdown(ui: &mut Ui, id: Id, options: &[&str], current: &mut u32) -> boo
     painter.rect_stroke(
         rect,
         egui::CornerRadius::same(2),
-        Stroke::new(1.0, SEG_BORDER),
+        Stroke::new(1.0_f32, SEG_BORDER),
         egui::StrokeKind::Outside,
     );
     painter.text(
@@ -490,7 +490,7 @@ pub fn dropdown(ui: &mut Ui, id: Id, options: &[&str], current: &mut u32) -> boo
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgba_premultiplied(20, 20, 22, 252))
-                    .stroke(Stroke::new(1.0, SEG_BORDER))
+                    .stroke(Stroke::new(1.0_f32, SEG_BORDER))
                     .inner_margin(egui::Margin::same(2))
                     .show(ui, |ui| {
                         ui.set_min_width(popup_inner_w);
@@ -598,7 +598,7 @@ pub fn small_button(ui: &mut Ui, label: &str, variant: ButtonVariant) -> bool {
     painter.rect_stroke(
         rect,
         egui::CornerRadius::same(2),
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Outside,
     );
     painter.galley(
@@ -636,7 +636,7 @@ pub fn copy_icon_button(ui: &mut Ui) -> bool {
     painter.rect_stroke(
         rect,
         egui::CornerRadius::same(2),
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Outside,
     );
 
@@ -644,7 +644,7 @@ pub fn copy_icon_button(ui: &mut Ui) -> bool {
     let cx = rect.center().x;
     let cy = rect.center().y;
     let icon_stroke = Stroke::new(
-        1.0,
+        1.0_f32,
         if hovered {
             Color32::WHITE
         } else {
@@ -693,7 +693,7 @@ pub fn copy_icon_button(ui: &mut Ui) -> bool {
 pub fn text_area(ui: &mut Ui, id: Id, text: &str, editable: bool) {
     egui::Frame::NONE
         .fill(Color32::from_rgba_premultiplied(6, 6, 8, 220))
-        .stroke(Stroke::new(1.0, HAIRLINE))
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -786,7 +786,7 @@ pub fn main_button(ui: &mut Ui, label: &str, variant: ButtonVariant) -> bool {
     painter.rect_stroke(
         rect,
         egui::CornerRadius::same(0),
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Outside,
     );
     painter.galley(
@@ -812,7 +812,7 @@ pub fn hairline_rule(ui: &mut Ui) {
     let rect = painter.clip_rect();
     painter.line_segment(
         [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0, HAIRLINE),
+        Stroke::new(1.0_f32, HAIRLINE),
     );
 }
 
@@ -888,7 +888,7 @@ pub fn status_footer(ui: &mut Ui, status: &str, right: &str) {
         ui.painter().circle_stroke(
             dot_rect.center(),
             4.5,
-            Stroke::new(1.0, Color32::from_rgba_premultiplied(108, 171, 122, 80)),
+            Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(108, 171, 122, 80)),
         );
         ui.label(
             egui::RichText::new(status)

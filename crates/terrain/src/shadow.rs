@@ -1,5 +1,3 @@
-use core::f32;
-
 #[cfg(target_arch = "aarch64")]
 use crate::SendPtr;
 #[cfg(target_arch = "aarch64")]

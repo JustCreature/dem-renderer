@@ -129,23 +129,57 @@ pub(super) struct TierData {
     pub(super) gpu_ao_u8: Vec<u8>,
 }
 
-/// Per-tier channel state and drift-detection bookkeeping.
+/// Worker-result bundle for an ortho albedo window: pre-packed RGBA bytes (in
+/// `window.rgba`), CPU-generated mips, and the WGS84 centre for drift tracking.
+pub(super) struct ColorData {
+    pub(super) window: dem_io::ColorWindow,
+    pub(super) mips: Vec<(u32, u32, Vec<u8>)>,
+    pub(super) centre_lat: f64,
+    pub(super) centre_lon: f64,
+}
+
+/// Anything a streaming worker can deliver: exposes the WGS84 centre of the
+/// loaded window so `StreamingTier` can do payload-agnostic drift bookkeeping.
+pub(super) trait TierCentre {
+    fn centre(&self) -> (f64, f64);
+}
+
+impl TierCentre for TierData {
+    fn centre(&self) -> (f64, f64) {
+        (self.centre_lat, self.centre_lon)
+    }
+}
+
+impl TierCentre for ColorData {
+    fn centre(&self) -> (f64, f64) {
+        (self.centre_lat, self.centre_lon)
+    }
+}
+
+/// Per-tier channel state and drift-detection bookkeeping, generic over the
+/// worker's payload (`TierData` for height tiers, `ColorData` for ortho).
 ///
 /// `last_cx`/`last_cy` store WGS84 (lat, lon) in degrees.
 /// `drift_threshold_m` is stored in degrees (metres / M_PER_DEG).
-pub(super) struct StreamingTier {
+///
+/// The worker answers every request: `Some` with the new window, or `None` when there is
+/// nothing to show there (no tile covers the spot, or reading it failed). Without that
+/// second answer `computing` would stay set and the tier would never load again.
+pub(super) struct StreamingTier<T: TierCentre = TierData> {
     pub(super) tx: mpsc::SyncSender<(f64, f64)>,
-    rx: mpsc::Receiver<TierData>,
+    rx: mpsc::Receiver<Option<T>>,
     pub(super) computing: bool,
+    /// Centre of the last request sent to the worker.
+    requested: (f64, f64),
     last_cx: f64,
     last_cy: f64,
     drift_threshold_m: f64,
 }
 
-impl StreamingTier {
+impl<T: TierCentre> StreamingTier<T> {
     pub(super) fn new(
         tx: mpsc::SyncSender<(f64, f64)>,
-        rx: mpsc::Receiver<TierData>,
+        rx: mpsc::Receiver<Option<T>>,
         init_cx: f64,
         init_cy: f64,
         drift_threshold_m: f64,
@@ -154,6 +188,7 @@ impl StreamingTier {
             tx,
             rx,
             computing: false,
+            requested: (init_cx, init_cy),
             last_cx: init_cx,
             last_cy: init_cy,
             drift_threshold_m,
@@ -172,6 +207,7 @@ impl StreamingTier {
     pub(super) fn try_trigger(&mut self, e: f64, n: f64) -> bool {
         if self.tx.try_send((e, n)).is_ok() {
             self.computing = true;
+            self.requested = (e, n);
             true
         } else {
             false
@@ -180,16 +216,18 @@ impl StreamingTier {
 
     /// Poll for a finished bundle. On success, clears `computing` and
     /// updates `last_cx`/`last_cy` from the bundle's centre coordinates.
-    pub(super) fn try_recv(&mut self) -> Option<TierData> {
-        match self.rx.try_recv() {
-            Ok(data) => {
-                self.computing = false;
-                self.last_cx = data.centre_lat;
-                self.last_cy = data.centre_lon;
-                Some(data)
-            }
-            Err(_) => None,
-        }
+    ///
+    /// When the worker found nothing, the requested spot becomes the new centre: the
+    /// next attempt waits until the camera has drifted again instead of repeating the
+    /// same failing request every frame.
+    pub(super) fn try_recv(&mut self) -> Option<T> {
+        let reply = self.rx.try_recv().ok()?;
+        self.computing = false;
+        (self.last_cx, self.last_cy) = match &reply {
+            Some(data) => data.centre(),
+            None => self.requested,
+        };
+        reply
     }
 
     /// Force-reset drift tracking so `needs_reload` returns true on the next check.
@@ -211,6 +249,70 @@ impl StreamingTier {
     }
 }
 
+/// Drift threshold of the base tier in degrees, the unit `StreamingTier` works in for
+/// every CRS (the camera position it gets is always WGS84 lat/lon).
+///
+/// Capped to half the actual window half-extent so that the camera always stays inside the
+/// loaded window between reloads. For large-overview tiles the window >> the base radius
+/// and the preset wins; for GPU-capped tiles (e.g. 1m NZ LiDAR, 8192 px = 8 km) the derived
+/// value is much smaller.
+pub(super) fn base_drift_threshold_deg(hm: &Heightmap, preset_drift_m: f64) -> f64 {
+    let half_m = (hm.cols as f64 * hm.dx_meters).min(hm.rows as f64 * hm.dy_meters) * 0.5;
+    preset_drift_m.min(half_m * 0.5) / M_PER_DEG
+}
+
+/// Worker loop shared by all tiers: answer every `(lat, lon)` request until either side
+/// hangs up. `load` returns `None` when there is nothing to show at that spot.
+fn serve_requests<T>(
+    requests: &mpsc::Receiver<(f64, f64)>,
+    replies: &mpsc::Sender<Option<T>>,
+    mut load: impl FnMut(f64, f64) -> Option<T>,
+) {
+    while let Ok((lat, lon)) = requests.recv() {
+        if replies.send(load(lat, lon)).is_err() {
+            break;
+        }
+    }
+}
+
+/// `extract_window` that logs a failure and turns it into `None`.
+fn read_window(
+    path: &std::path::Path,
+    centre_crs: (f64, f64),
+    radius: f64,
+    ifd: usize,
+) -> Option<Heightmap> {
+    extract_window(path, centre_crs, radius, ifd)
+        .inspect_err(|e| eprintln!("[tier] could not read {}: {e}", path.display()))
+        .ok()
+}
+
+/// Merge the windows read from the base tiles into one heightmap; `None` without windows.
+///
+/// Geographic windows always go through the stitcher, even a single one: `extract_window`
+/// leaves degrees in `dx_meters` and nothing in `dx_deg`, and the stitcher is what turns
+/// them into the metres and degrees everything downstream relies on.
+fn merge_base_windows(
+    windows: Vec<Heightmap>,
+    is_geo: bool,
+    (lat, lon): (f64, f64),
+    (radius_deg_lat, radius_deg_lon): (f64, f64),
+) -> Option<Heightmap> {
+    if windows.is_empty() {
+        return None;
+    }
+    if windows.len() == 1 && !is_geo {
+        return windows.into_iter().next();
+    }
+    Some(stitch_windows_geographic(
+        windows,
+        lon,
+        lat,
+        radius_deg_lon,
+        radius_deg_lat,
+    ))
+}
+
 /// Find the finest IFD level where scale ≥ `min_scale_m` and window fits in `max_px`.
 pub(super) fn select_ifd(scales: &[f64], min_scale_m: f64, radius_m: f64, max_px: u32) -> usize {
     for (i, &scale) in scales.iter().enumerate() {
@@ -222,11 +324,177 @@ pub(super) fn select_ifd(scales: &[f64], min_scale_m: f64, radius_m: f64, max_px
     scales.len().saturating_sub(1)
 }
 
+/// `select_ifd` over mask-filtered `(ifd, scale)` pairs (from
+/// `dem_io::ifd_overview_levels`) — needed for ortho mosaics whose IFD chain
+/// interleaves transparency-mask IFDs with the overview pyramid, where a raw
+/// scale index no longer equals the IFD index.
+pub(super) fn select_overview_level(
+    levels: &[(usize, f64)],
+    min_scale_m: f64,
+    radius_m: f64,
+    max_px: u32,
+) -> (usize, f64) {
+    for &(ifd, scale) in levels {
+        let window_px = (radius_m * 2.0 / scale) as u32;
+        if scale >= min_scale_m && window_px <= max_px {
+            return (ifd, scale);
+        }
+    }
+    levels.last().copied().unwrap_or((0, 1.0))
+}
+
+/// Ortho albedo window geometry per VRAM class. Target scales snap to the BEV
+/// mosaics' 0.2·2^k overview pyramid inside `select_overview_level`; RGBA8 +
+/// ⅓ mips puts the steady-state cost at ≈170 MB (Mid), ≈330 MB (High), ≈17 MB
+/// (Low) for both windows together — reclaimed first by the OOM ladder.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OrthoRadii {
+    pub(super) fine_radius_m: f64,
+    pub(super) fine_min_scale_m: f64,
+    pub(super) fine_drift_m: f64,
+    pub(super) close_radius_m: f64,
+    pub(super) close_min_scale_m: f64,
+    pub(super) close_drift_m: f64,
+}
+
+pub(super) fn ortho_radii(class: VramClass) -> OrthoRadii {
+    match class {
+        VramClass::High => OrthoRadii {
+            fine_radius_m: 3_000.0,
+            fine_min_scale_m: 0.75,
+            fine_drift_m: 800.0,
+            close_radius_m: 20_000.0,
+            close_min_scale_m: 6.0,
+            close_drift_m: 3_000.0,
+        },
+        VramClass::Mid => OrthoRadii {
+            fine_radius_m: 2_000.0,
+            fine_min_scale_m: 0.75,
+            fine_drift_m: 600.0,
+            close_radius_m: 14_000.0,
+            close_min_scale_m: 6.0,
+            close_drift_m: 2_000.0,
+        },
+        VramClass::Low => OrthoRadii {
+            fine_radius_m: 1_000.0,
+            fine_min_scale_m: 1.5,
+            fine_drift_m: 300.0,
+            close_radius_m: 8_000.0,
+            close_min_scale_m: 12.0,
+            close_drift_m: 1_500.0,
+        },
+    }
+}
+
+/// Spawn a background worker that streams camera-centred ortho albedo windows
+/// (RGB orthophoto + land-cover material codes packed RGBA). Mirrors the height
+/// tier workers: receives WGS84 `(lat, lon)`, resolves the ortho tile's CRS and
+/// mask-filtered overview level, reads + converts the window, packs mips, sends.
+fn spawn_color_worker(
+    ortho_index: Arc<super::tile_index::TileIndex>,
+    lc_index: Arc<super::tile_index::TileIndex>,
+    radius_m: f64,
+    min_scale_m: f64,
+    drift_m: f64,
+    label: &'static str,
+) -> StreamingTier<ColorData> {
+    use super::tile_index::tiles_overlapping_wgs84;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    let (tx, worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
+    let (worker_tx, rx) = mpsc::channel::<Option<ColorData>>();
+
+    std::thread::spawn(move || {
+        // Overview walking opens the file and touches every IFD header; cache
+        // per path so steady-state reloads skip it.
+        let mut levels_cache: HashMap<PathBuf, Vec<(usize, f64)>> = HashMap::new();
+        let levels_for =
+            |cache: &mut HashMap<PathBuf, Vec<(usize, f64)>>, path: &Path| -> Vec<(usize, f64)> {
+                if let Some(v) = cache.get(path) {
+                    return v.clone();
+                }
+                let v = dem_io::ifd_overview_levels(path).unwrap_or_else(|_| vec![(0, 1.0)]);
+                cache.insert(path.to_path_buf(), v.clone());
+                v
+            };
+
+        serve_requests(&worker_rx, &worker_tx, |lat, lon| {
+            let overlapping = tiles_overlapping_wgs84(&ortho_index, lat, lon, radius_m);
+            let entry = &ortho_index[*overlapping.first()?];
+            let centre = dem_io::crs::from_wgs84(lat, lon, &entry.crs_proj4).ok()?;
+            let rgb_levels = levels_for(&mut levels_cache, &entry.path);
+            let (rgb_ifd, rgb_scale) =
+                select_overview_level(&rgb_levels, min_scale_m, radius_m, GPU_SAFE_PX as u32);
+
+            // Land cover: pick the overview whose scale sits closest to the
+            // chosen RGB scale so the nearest-resampling in extract_color_window
+            // is ~1:1.
+            let lc_entry = tiles_overlapping_wgs84(&lc_index, lat, lon, radius_m)
+                .first()
+                .map(|&i| &lc_index[i]);
+            let (lc_path, lc_ifd) = match lc_entry {
+                Some(e) => {
+                    let lc_levels = levels_for(&mut levels_cache, &e.path);
+                    let ifd = lc_levels
+                        .iter()
+                        .min_by(|a, b| {
+                            (a.1 - rgb_scale)
+                                .abs()
+                                .partial_cmp(&(b.1 - rgb_scale).abs())
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .map(|&(i, _)| i);
+                    (Some(e.path.clone()), ifd)
+                }
+                None => (None, None),
+            };
+
+            let t0 = std::time::Instant::now();
+            let window = dem_io::extract_color_window(
+                &entry.path,
+                lc_path.as_deref(),
+                centre,
+                radius_m,
+                rgb_ifd,
+                lc_ifd,
+            )
+            .inspect_err(|e| eprintln!("[ortho-{label}] window failed: {e}"))
+            .ok()?;
+            let mips = render_gpu::gen_rgba_mip_bytes(
+                &window.rgba,
+                window.georef.cols,
+                window.georef.rows,
+            );
+            eprintln!(
+                "[ortho-{label}] {}×{} at {:.1} m/px  ({:.2?})",
+                window.georef.cols,
+                window.georef.rows,
+                window.georef.dx_meters,
+                t0.elapsed()
+            );
+            Some(ColorData {
+                window,
+                mips,
+                centre_lat: lat,
+                centre_lon: lon,
+            })
+        });
+    });
+
+    // last centre (0, 0) guarantees the first drift check fires immediately.
+    StreamingTier::new(tx, rx, 0.0, 0.0, drift_m / M_PER_DEG)
+}
+
 /// Persistent state for BEV multi-tier streaming mode.
 pub(super) struct BevBaseState {
     pub(super) base: StreamingTier, // wide window, low resolution (IFD-2/1)
     pub(super) close: StreamingTier, // close window, 5 m/px (IFD-0)
     pub(super) fine: Option<StreamingTier>, // fine window, 1 m/px (1m tile IFD-0); None if no 1m tiles available
+    /// Ortho albedo streamers (fine + close windows); None when no ortho mosaic
+    /// is configured or its file is missing.
+    pub(super) color_fine: Option<StreamingTier<ColorData>>,
+    pub(super) color_close: Option<StreamingTier<ColorData>>,
 }
 
 impl BevBaseState {
@@ -243,10 +511,14 @@ impl BevBaseState {
         fine_index: Arc<super::tile_index::TileIndex>,
         close_index: Arc<super::tile_index::TileIndex>,
         base_index: Arc<super::tile_index::TileIndex>,
+        surface_index: Arc<super::tile_index::TileIndex>,
+        ortho_index: Arc<super::tile_index::TileIndex>,
+        lc_index: Arc<super::tile_index::TileIndex>,
         cam_lat: f64,
         cam_lon: f64,
         lat_rad: f32,
         radii: TierRadii,
+        ortho: OrthoRadii,
         hm: &Arc<Heightmap>,
         scene: &mut GpuScene,
     ) -> Self {
@@ -258,47 +530,37 @@ impl BevBaseState {
 
         // base worker
         let (base_tx, base_worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-        let (base_worker_tx, base_rx) = mpsc::channel::<TierData>();
+        let (base_worker_tx, base_rx) = mpsc::channel::<Option<TierData>>();
         let base_idx = Arc::clone(&base_index);
         let lat_rad_b = lat_rad;
         std::thread::spawn(move || {
-            while let Ok((lat, lon)) = base_worker_rx.recv() {
+            serve_requests(&base_worker_rx, &base_worker_tx, |lat, lon| {
                 let radius_deg_lat = base_radius_m / M_PER_DEG;
                 let radius_deg_lon = base_radius_m / (M_PER_DEG * lat.to_radians().cos());
                 let overlapping = tiles_overlapping_wgs84(&base_idx, lat, lon, base_radius_m);
-                if overlapping.is_empty() {
-                    continue;
-                }
                 // Convert camera to the first entry's CRS for AO and cap_to_gpu_limit.
-                let first = &base_idx[overlapping[0]];
-                let Ok((cam_cx, cam_cy)) = dem_io::crs::from_wgs84(lat, lon, &first.crs_proj4)
-                else {
-                    continue;
-                };
+                let first = &base_idx[*overlapping.first()?];
+                let (cam_cx, cam_cy) = dem_io::crs::from_wgs84(lat, lon, &first.crs_proj4).ok()?;
                 let is_geo = dem_io::crs::is_geographic(&first.crs_proj4);
                 let windows: Vec<_> = overlapping
                     .iter()
                     .filter_map(|&i| {
                         let e = &base_idx[i];
-                        let Ok((cx, cy)) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4) else {
-                            return None;
-                        };
+                        let (cx, cy) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4).ok()?;
                         let radius = if is_geo {
                             radius_deg_lon.max(radius_deg_lat)
                         } else {
                             base_radius_m
                         };
-                        extract_window(&e.path, (cx, cy), radius, e.ifd).ok()
+                        read_window(&e.path, (cx, cy), radius, e.ifd)
                     })
                     .collect();
-                if windows.is_empty() {
-                    continue;
-                }
-                let raw = if windows.len() == 1 {
-                    windows.into_iter().next().unwrap()
-                } else {
-                    stitch_windows_geographic(windows, lon, lat, radius_deg_lon, radius_deg_lat)
-                };
+                let raw = merge_base_windows(
+                    windows,
+                    is_geo,
+                    (lat, lon),
+                    (radius_deg_lat, radius_deg_lon),
+                )?;
                 let mut hm = cap_to_gpu_limit(raw, cam_cx, cam_cy);
                 dem_io::clamp_nodata_to_sea(&mut hm);
                 let hm = Arc::new(hm);
@@ -319,23 +581,18 @@ impl BevBaseState {
                 let gpu_hm_mips = render_gpu::gen_hm_mip_bytes(&gpu_hm_f16, hm.cols, hm.rows);
                 let gpu_normals_u32 = render_gpu::pack_normals_u32_bytes(&normals.nx, &normals.ny);
                 let gpu_ao_u8 = render_gpu::pack_ao_u8(&ao);
-                if base_worker_tx
-                    .send(TierData {
-                        hm,
-                        shadow,
-                        centre_lat: lat,
-                        centre_lon: lon,
-                        gpu_normals_rg16: vec![],
-                        gpu_normals_u32,
-                        gpu_hm_f16,
-                        gpu_hm_mips,
-                        gpu_ao_u8,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+                Some(TierData {
+                    hm,
+                    shadow,
+                    centre_lat: lat,
+                    centre_lon: lon,
+                    gpu_normals_rg16: vec![],
+                    gpu_normals_u32,
+                    gpu_hm_f16,
+                    gpu_hm_mips,
+                    gpu_ao_u8,
+                })
+            });
         });
 
         // close worker
@@ -347,24 +604,16 @@ impl BevBaseState {
         let recent_5m_fine = Arc::clone(&recent_5m);
 
         let (hm5m_tx, hm5m_worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-        let (hm5m_worker_tx, hm5m_rx) = mpsc::channel::<TierData>();
+        let (hm5m_worker_tx, hm5m_rx) = mpsc::channel::<Option<TierData>>();
         let close_idx = Arc::clone(&close_index);
         let lat_rad_5m = lat_rad;
         let base_hm_close = Arc::clone(hm);
         std::thread::spawn(move || {
-            while let Ok((lat, lon)) = hm5m_worker_rx.recv() {
+            serve_requests(&hm5m_worker_rx, &hm5m_worker_tx, |lat, lon| {
                 let overlapping = tiles_overlapping_wgs84(&close_idx, lat, lon, close_radius_m);
-                if overlapping.is_empty() {
-                    continue;
-                }
-                let entry = &close_idx[overlapping[0]];
-                let Ok((cx, cy)) = dem_io::crs::from_wgs84(lat, lon, &entry.crs_proj4) else {
-                    continue;
-                };
-                let Ok(hm5m_raw) = extract_window(&entry.path, (cx, cy), close_radius_m, entry.ifd)
-                else {
-                    continue;
-                };
+                let entry = &close_idx[*overlapping.first()?];
+                let (cx, cy) = dem_io::crs::from_wgs84(lat, lon, &entry.crs_proj4).ok()?;
+                let hm5m_raw = read_window(&entry.path, (cx, cy), close_radius_m, entry.ifd)?;
                 let mut hm5m_raw = cap_to_gpu_limit(hm5m_raw, cx, cy);
                 dem_io::fill_nodata_from_base(&mut hm5m_raw, &base_hm_close);
                 dem_io::clamp_nodata_to_sea(&mut hm5m_raw);
@@ -380,23 +629,18 @@ impl BevBaseState {
                 // Use the *requested* centre, not the geometric window centre.
                 // Near a tile edge the window is clipped, so its geometric centre drifts
                 // away from the camera — triggering an infinite reload loop.
-                if hm5m_worker_tx
-                    .send(TierData {
-                        hm: hm5m,
-                        shadow,
-                        centre_lat: lat,
-                        centre_lon: lon,
-                        gpu_normals_rg16,
-                        gpu_normals_u32: vec![],
-                        gpu_hm_f16: vec![],
-                        gpu_hm_mips: vec![],
-                        gpu_ao_u8: vec![],
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+                Some(TierData {
+                    hm: hm5m,
+                    shadow,
+                    centre_lat: lat,
+                    centre_lon: lon,
+                    gpu_normals_rg16,
+                    gpu_normals_u32: vec![],
+                    gpu_hm_f16: vec![],
+                    gpu_hm_mips: vec![],
+                    gpu_ao_u8: vec![],
+                })
+            });
         });
 
         // blocking initial close-tier load
@@ -461,45 +705,48 @@ impl BevBaseState {
             None
         } else {
             let (hm1m_tx, hm1m_worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-            let (hm1m_worker_tx, hm1m_rx) = mpsc::channel::<TierData>();
+            let (hm1m_worker_tx, hm1m_rx) = mpsc::channel::<Option<TierData>>();
             let fine_idx = Arc::clone(&fine_index);
+            let surface_idx = Arc::clone(&surface_index);
             let lat_rad_1m = lat_rad;
             let recent_5m_w = recent_5m_fine;
             std::thread::spawn(move || {
-                while let Ok((lat, lon)) = hm1m_worker_rx.recv() {
+                serve_requests(&hm1m_worker_rx, &hm1m_worker_tx, |lat, lon| {
                     let overlapping = tiles_overlapping_wgs84(&fine_idx, lat, lon, fine_radius_m);
-                    if overlapping.is_empty() {
-                        continue;
-                    }
-                    let entry = &fine_idx[overlapping[0]];
-                    let Ok((e_tile, n_tile)) = dem_io::crs::from_wgs84(lat, lon, &entry.crs_proj4)
-                    else {
-                        continue;
-                    };
+                    let entry = &fine_idx[*overlapping.first()?];
+                    let (e_tile, n_tile) =
+                        dem_io::crs::from_wgs84(lat, lon, &entry.crs_proj4).ok()?;
                     let windows: Vec<_> = overlapping
                         .iter()
                         .filter_map(|&i| {
                             let e = &fine_idx[i];
-                            let Ok((et, nt)) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4)
-                            else {
-                                return None;
-                            };
-                            extract_window(&e.path, (et, nt), fine_radius_m, e.ifd).ok()
+                            let (et, nt) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4).ok()?;
+                            read_window(&e.path, (et, nt), fine_radius_m, e.ifd)
                         })
                         .collect();
-                    if windows.is_empty() {
-                        continue;
-                    }
-                    let raw1m = if windows.len() == 1 {
-                        windows.into_iter().next().unwrap()
-                    } else {
-                        stitch_windows(windows, e_tile, n_tile, fine_radius_m)
+                    let raw1m = match windows.len() {
+                        0 => return None,
+                        1 => windows.into_iter().next()?,
+                        _ => stitch_windows(windows, e_tile, n_tile, fine_radius_m),
                     };
                     let mut raw1m = cap_to_gpu_limit(raw1m, e_tile, n_tile);
                     if let Ok(g) = recent_5m_w.lock()
                         && let Some(ref close_hm) = *g
                     {
                         dem_io::fill_nodata_from_base(&mut raw1m, close_hm);
+                    }
+                    // DSM overlay: composite trees/buildings over the bare-earth
+                    // DTM wherever surface tiles cover this window. Normals,
+                    // shadows and the bicubic march then all see the composite,
+                    // so the canopy gets geometry and self-shadowing for free.
+                    for &si in &tiles_overlapping_wgs84(&surface_idx, lat, lon, fine_radius_m) {
+                        let e = &surface_idx[si];
+                        let Ok((set, snt)) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4) else {
+                            continue;
+                        };
+                        if let Ok(dsm) = extract_window(&e.path, (set, snt), fine_radius_m, e.ifd) {
+                            dem_io::composite_surface_over(&mut raw1m, &dsm, 6);
+                        }
                     }
                     dem_io::clamp_nodata_to_sea(&mut raw1m);
                     let hm1m = Arc::new(raw1m);
@@ -509,23 +756,18 @@ impl BevBaseState {
                         terrain::compute_shadow_vector_par_with_azimuth(&hm1m, az, el, 200.0);
                     let gpu_normals_rg16 =
                         render_gpu::pack_normals_rg16_bytes(&normals.nx, &normals.ny);
-                    if hm1m_worker_tx
-                        .send(TierData {
-                            hm: hm1m,
-                            shadow,
-                            centre_lat: lat,
-                            centre_lon: lon,
-                            gpu_normals_rg16,
-                            gpu_normals_u32: vec![],
-                            gpu_hm_f16: vec![],
-                            gpu_hm_mips: vec![],
-                            gpu_ao_u8: vec![],
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                    Some(TierData {
+                        hm: hm1m,
+                        shadow,
+                        centre_lat: lat,
+                        centre_lon: lon,
+                        gpu_normals_rg16,
+                        gpu_normals_u32: vec![],
+                        gpu_hm_f16: vec![],
+                        gpu_hm_mips: vec![],
+                        gpu_ao_u8: vec![],
+                    })
+                });
             });
             Some(StreamingTier::new(
                 hm1m_tx,
@@ -536,13 +778,32 @@ impl BevBaseState {
             ))
         };
 
-        // Base drift threshold: cap to half the actual window half-extent so that the camera
-        // always stays inside the loaded window between reloads.  For large-overview tiles
-        // the window >> base_radius_m and the constant wins; for GPU-capped tiles
-        // (e.g. 1m NZ LiDAR, 8192 px = 8 km) the derived value is much smaller.
-        let base_half_m = (hm.cols as f64 * hm.dx_meters).min(hm.rows as f64 * hm.dy_meters) * 0.5;
-        let effective_base_threshold = radii.base_drift_m.min(base_half_m * 0.5);
-        let base_drift_deg = effective_base_threshold / M_PER_DEG;
+        let base_drift_deg = base_drift_threshold_deg(hm, radii.base_drift_m);
+
+        // Ortho albedo streamers — only when an ortho mosaic actually resolved.
+        // (Land cover alone does nothing: material codes ride the ortho window.)
+        let (color_fine, color_close) = if ortho_index.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(spawn_color_worker(
+                    Arc::clone(&ortho_index),
+                    Arc::clone(&lc_index),
+                    ortho.fine_radius_m,
+                    ortho.fine_min_scale_m,
+                    ortho.fine_drift_m,
+                    "fine",
+                )),
+                Some(spawn_color_worker(
+                    ortho_index,
+                    lc_index,
+                    ortho.close_radius_m,
+                    ortho.close_min_scale_m,
+                    ortho.close_drift_m,
+                    "close",
+                )),
+            )
+        };
 
         BevBaseState {
             base: StreamingTier::new(base_tx, base_rx, cam_lat, cam_lon, base_drift_deg),
@@ -554,6 +815,8 @@ impl BevBaseState {
                 effective_close_threshold / M_PER_DEG,
             ),
             fine,
+            color_fine,
+            color_close,
         }
     }
 }
@@ -716,6 +979,67 @@ mod tests {
         assert!(hi.fine_radius_m >= mid.fine_radius_m && mid.fine_radius_m >= lo.fine_radius_m);
     }
 
+    // ortho_radii
+
+    #[test]
+    fn ortho_radii_are_internally_ordered() {
+        for class in [VramClass::Low, VramClass::Mid, VramClass::High] {
+            let o = ortho_radii(class);
+            assert!(
+                o.fine_radius_m < o.close_radius_m,
+                "{class:?}: fine ortho window must sit inside the close one"
+            );
+            assert!(
+                o.fine_min_scale_m < o.close_min_scale_m,
+                "{class:?}: fine window must target finer texels"
+            );
+            // A drift ≥ radius would let the camera exit before a reload fires.
+            assert!(o.fine_drift_m < o.fine_radius_m, "{class:?} fine drift");
+            assert!(o.close_drift_m < o.close_radius_m, "{class:?} close drift");
+            // The selected window must fit GPU_SAFE_PX at the target scale.
+            assert!(
+                (o.fine_radius_m * 2.0 / o.fine_min_scale_m) as usize <= GPU_SAFE_PX,
+                "{class:?}: fine ortho window exceeds the GPU texture cap"
+            );
+            assert!(
+                (o.close_radius_m * 2.0 / o.close_min_scale_m) as usize <= GPU_SAFE_PX,
+                "{class:?}: close ortho window exceeds the GPU texture cap"
+            );
+        }
+    }
+
+    // select_overview_level
+
+    #[test]
+    fn select_overview_level_keeps_mask_filtered_ifd_indices() {
+        // Levels as ifd_overview_levels reports them for the BEV RGB mosaic:
+        // IFD 1 is a transparency mask, so the pyramid jumps 0 → 2.
+        let levels = [
+            (0usize, 0.2),
+            (2, 0.4),
+            (3, 0.8),
+            (4, 1.6),
+            (5, 3.2),
+            (6, 6.4),
+        ];
+        // Fine ortho (≥0.75 m, 2 km radius): 0.8 m level → IFD 3, not index 2.
+        assert_eq!(
+            select_overview_level(&levels, 0.75, 2_000.0, 8192),
+            (3, 0.8)
+        );
+        // Close ortho (≥6 m, 14 km radius): 6.4 m level → IFD 6.
+        assert_eq!(
+            select_overview_level(&levels, 6.0, 14_000.0, 8192),
+            (6, 6.4)
+        );
+        // Nothing fits → coarsest level.
+        assert_eq!(
+            select_overview_level(&levels, 0.2, 1.0e9, 8192),
+            (6, 6.4),
+            "fall through to the coarsest pair"
+        );
+    }
+
     // select_ifd
 
     #[test]
@@ -766,6 +1090,122 @@ mod tests {
         assert_eq!((out.rows, out.cols), (100, 100));
     }
 
+    // cross_crs_world_origin / cross_crs_world_origin_and_extent
+
+    /// Projected heightmap with an explicit CRS + origin (1 m/px square).
+    fn crs_proj(proj4: &str, ox: f64, oy: f64, cols: usize, rows: usize) -> Heightmap {
+        let mut hm = proj_hm(rows, cols);
+        hm.crs_proj4 = proj4.to_string();
+        hm.crs_origin_x = ox;
+        hm.crs_origin_y = oy;
+        hm
+    }
+
+    /// Geographic heightmap (deg/px) with an explicit lon/lat origin.
+    fn crs_geo(lon0: f64, lat0: f64, dscale: f64, cols: usize, rows: usize) -> Heightmap {
+        let mut hm = proj_hm(rows, cols);
+        hm.crs_proj4 = "+proj=longlat +datum=WGS84 +no_defs".to_string();
+        hm.crs_origin_x = lon0;
+        hm.crs_origin_y = lat0;
+        hm.origin_lon = lon0;
+        hm.origin_lat = lat0;
+        hm.dx_deg = dscale;
+        hm.dy_deg = dscale;
+        hm.dx_meters = dscale * M_PER_DEG * lat0.to_radians().cos();
+        hm.dy_meters = dscale * M_PER_DEG;
+        hm
+    }
+
+    #[test]
+    fn cross_crs_same_crs_is_pure_offset() {
+        // Identical CRS → no projection: origin is the metre delta of the
+        // top-left corners (X right, Y down), extent is cols·dx / rows·dy, rot 0.
+        let utm = "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs";
+        let base = crs_proj(utm, 620_000.0, 5_240_000.0, 2000, 2000);
+        let mut hm = crs_proj(utm, 630_000.0, 5_235_000.0, 1000, 800);
+        hm.dx_meters = 2.0;
+        hm.dy_meters = 2.0;
+
+        let (ox, oy) = cross_crs_world_origin(&hm, &base);
+        assert_eq!((ox, oy), (10_000.0, 5_000.0), "metre offset of TL corners");
+
+        let (ox2, oy2, ex, ey, rot) = cross_crs_world_origin_and_extent(&hm, &base);
+        assert_eq!((ox2, oy2), (10_000.0, 5_000.0));
+        assert_eq!(ex, 2000.0, "extent_x = cols·dx");
+        assert_eq!(ey, 1600.0, "extent_y = rows·dy");
+        assert_eq!(rot, 0.0, "no meridian convergence within one CRS");
+    }
+
+    #[test]
+    fn cross_crs_projected_over_geographic_base_is_finite_and_sized() {
+        // 1 km UTM-32N window placed over a geographic (lon/lat) base — the
+        // geographic-base branch (cos-scaled metres + meridian rotation).
+        let base = crs_geo(11.4, 47.4, 0.000_27, 3000, 3000);
+        let hm = crs_proj(
+            "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs",
+            630_000.0,
+            5_235_000.0,
+            1000,
+            1000,
+        );
+        let (ox, oy, ex, ey, rot) = cross_crs_world_origin_and_extent(&hm, &base);
+        for v in [ox, oy, ex, ey, rot] {
+            assert!(v.is_finite(), "all outputs finite, got {v}");
+        }
+        // 1000 px @ 1 m projected into the base stays ~1 km within ±40 %.
+        assert!((600.0..1400.0).contains(&ex), "extent_x ≈ 1 km, got {ex}");
+        assert!((600.0..1400.0).contains(&ey), "extent_y ≈ 1 km, got {ey}");
+        // Meridian convergence between UTM-32N and lon/lat near 11.4°E is small.
+        assert!(rot.abs() < 0.3, "rotation small, got {rot} rad");
+    }
+
+    #[test]
+    fn cross_crs_projected_over_projected_base_is_finite_and_sized() {
+        // 1 km EPSG:3035 (LAEA) window over a UTM-32N base — the projected-base
+        // branch (from_wgs84 back into the base CRS).
+        let base = crs_proj(
+            "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs",
+            620_000.0,
+            5_240_000.0,
+            2000,
+            2000,
+        );
+        let hm = crs_proj(
+            "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 \
+             +ellps=GRS80 +towgs84=0,0,0 +units=m +no_defs",
+            4_430_000.0,
+            2_695_000.0,
+            1000,
+            1000,
+        );
+        let (ox, oy, ex, ey, rot) = cross_crs_world_origin_and_extent(&hm, &base);
+        for v in [ox, oy, ex, ey, rot] {
+            assert!(v.is_finite(), "all outputs finite, got {v}");
+        }
+        assert!((600.0..1400.0).contains(&ex), "extent_x ≈ 1 km, got {ex}");
+        assert!((600.0..1400.0).contains(&ey), "extent_y ≈ 1 km, got {ey}");
+        assert!(rot.abs() < 0.3, "rotation small, got {rot} rad");
+    }
+
+    #[test]
+    fn cross_crs_world_origin_geographic_base_branch() {
+        // Same geographic-base path for the origin-only helper.
+        let base = crs_geo(11.4, 47.4, 0.000_27, 3000, 3000);
+        let hm = crs_proj(
+            "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs",
+            630_000.0,
+            5_235_000.0,
+            1000,
+            1000,
+        );
+        let (ox, oy) = cross_crs_world_origin(&hm, &base);
+        // The metre offset is finite and on the order of the inter-origin
+        // distance (tens of km), i.e. the projection actually ran rather than
+        // returning the (0, 0) parse-failure fallback.
+        assert!(ox.is_finite() && oy.is_finite());
+        assert!(ox.abs() > 1.0 || oy.abs() > 1.0, "non-degenerate offset");
+    }
+
     #[test]
     fn cap_crops_oversized_axis_around_camera() {
         // 8200 px wide (over the 8192 limit), 4 px tall (under it).
@@ -783,7 +1223,7 @@ mod tests {
     fn streaming_tier(init_cx: f64, init_cy: f64, drift_m: f64) -> StreamingTier {
         // Worker-side endpoints are dropped immediately; these tests never send.
         let (tx, _worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-        let (_worker_tx, rx) = mpsc::channel::<TierData>();
+        let (_worker_tx, rx) = mpsc::channel::<Option<TierData>>();
         StreamingTier::new(tx, rx, init_cx, init_cy, drift_m)
     }
 
@@ -821,13 +1261,13 @@ mod tests {
     #[test]
     fn try_recv_updates_centre_and_clears_computing() {
         let (tx, _worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-        let (worker_tx, rx) = mpsc::channel::<TierData>();
+        let (worker_tx, rx) = mpsc::channel::<Option<TierData>>();
         let mut t = StreamingTier::new(tx, rx, 0.0, 0.0, 100.0);
         t.computing = true;
 
         let hm = Arc::new(proj_hm(2, 2));
         worker_tx
-            .send(TierData {
+            .send(Some(TierData {
                 hm,
                 shadow: ShadowMask {
                     data: vec![1.0; 4],
@@ -841,7 +1281,7 @@ mod tests {
                 gpu_hm_f16: Vec::new(),
                 gpu_hm_mips: Vec::new(),
                 gpu_ao_u8: Vec::new(),
-            })
+            }))
             .expect("send");
 
         let got = t.try_recv().expect("a bundle is queued");
@@ -855,5 +1295,256 @@ mod tests {
     fn try_recv_returns_none_when_idle() {
         let mut t = streaming_tier(0.0, 0.0, 100.0);
         assert!(t.try_recv().is_none());
+    }
+
+    #[test]
+    fn tier_recovers_after_leaving_the_coverage() {
+        // A worker that has data only north of 47°, like a tier at its coverage edge.
+        let (tx, worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
+        let (worker_tx, rx) = mpsc::channel::<Option<TierData>>();
+        let worker = std::thread::spawn(move || {
+            serve_requests(&worker_rx, &worker_tx, |lat, lon| {
+                (lat > 47.0).then(|| TierData {
+                    hm: Arc::new(proj_hm(2, 2)),
+                    shadow: ShadowMask {
+                        data: vec![1.0; 4],
+                        rows: 2,
+                        cols: 2,
+                    },
+                    centre_lat: lat,
+                    centre_lon: lon,
+                    gpu_normals_rg16: Vec::new(),
+                    gpu_normals_u32: Vec::new(),
+                    gpu_hm_f16: Vec::new(),
+                    gpu_hm_mips: Vec::new(),
+                    gpu_ao_u8: Vec::new(),
+                })
+            });
+        });
+        let mut tier = StreamingTier::new(tx, rx, 0.0, 0.0, 0.1);
+        let mut ask = |lat: f64| {
+            assert!(tier.needs_reload(lat, 11.0) && tier.try_trigger(lat, 11.0));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut data = None;
+            while tier.computing && std::time::Instant::now() < deadline {
+                data = tier.try_recv();
+                std::thread::yield_now();
+            }
+            assert!(!tier.computing, "no answer for lat {lat}");
+            assert!(
+                !tier.needs_reload(lat, 11.0),
+                "must not repeat the same request every frame"
+            );
+            data.is_some()
+        };
+
+        assert!(ask(47.5), "inside the coverage");
+        assert!(!ask(46.5), "outside the coverage");
+        assert!(ask(47.5), "back inside: detail loads again");
+
+        drop(tier);
+        worker.join().unwrap();
+    }
+
+    // base tier
+
+    #[test]
+    fn base_threshold_is_in_degrees_for_projected_tiles() {
+        // 8192 px at 10 m = 82 km window → a quarter of it (20 km) caps the 30 km preset.
+        let mut hm = proj_hm(1, 1);
+        (hm.rows, hm.cols) = (8192, 8192);
+        (hm.dx_meters, hm.dy_meters) = (10.0, 10.0);
+        let deg = base_drift_threshold_deg(&hm, 30_000.0);
+        assert!((deg - 20_480.0 / M_PER_DEG).abs() < 1e-12, "got {deg}");
+        // A window far larger than needed leaves the preset in charge.
+        (hm.dx_meters, hm.dy_meters) = (100.0, 100.0);
+        let deg = base_drift_threshold_deg(&hm, 30_000.0);
+        assert!((deg - 30_000.0 / M_PER_DEG).abs() < 1e-12, "got {deg}");
+    }
+
+    #[test]
+    fn single_geographic_base_window_gets_real_units() {
+        // What `extract_window` returns for a geographic tile: degrees in dx_meters.
+        let deg_per_px = 0.001;
+        let mut win = proj_hm(20, 20);
+        win.crs_proj4 = "+proj=longlat +datum=WGS84 +no_defs".to_string();
+        (win.dx_meters, win.dy_meters) = (deg_per_px, deg_per_px);
+        (win.crs_origin_x, win.crs_origin_y) = (10.99, 47.01);
+
+        let hm = merge_base_windows(vec![win], true, (47.0, 11.0), (0.01, 0.01)).unwrap();
+        assert_eq!((hm.dx_deg, hm.dy_deg), (deg_per_px, deg_per_px));
+        assert!((hm.dy_meters - deg_per_px * M_PER_DEG).abs() < 1e-6);
+        assert!(merge_base_windows(vec![], true, (47.0, 11.0), (0.01, 0.01)).is_none());
+    }
+
+    /// Offscreen end-to-end render of the DSM + ortho pipeline against the real
+    /// Tirol tiles: DTM window + DSM composite as geometry, RGB ortho + land
+    /// cover as albedo, placed with the production `cross_crs_world_origin_and_extent`,
+    /// rendered through the real shader, read back, and saved to
+    /// `/tmp/offscreen_dsm_ortho.png` for visual inspection.
+    ///
+    /// Skips when the multi-GB local tiles (gitignored) or a GPU adapter are
+    /// absent, so CI stays green. Run with:
+    /// `cargo test --release --bin dem_renderer offscreen -- --nocapture`
+    #[test]
+    fn offscreen_dsm_ortho_render_smoke() {
+        let tiles = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tiles");
+        let dtm = tiles.join("big_size/CRS3035RES50000mN2650000E4450000.tif");
+        let dsm = tiles.join("big_size/ALS_DSM_CRS3035RES50000mN2650000E4450000.tif");
+        let rgb = tiles.join("color/2019470_Mosaik_RGB.tif");
+        let lc = tiles.join("color/2022470_Mosaik_LC.tif");
+        if ![&dtm, &dsm, &rgb, &lc].iter().all(|p| p.exists()) {
+            eprintln!("skipping — local Tirol tiles not present");
+            return;
+        }
+
+        // Mayrhofen valley: inside DSM, ortho and land-cover coverage.
+        let (lat, lon) = (47.16, 11.86);
+        let radius = 2_000.0;
+        let (width, height) = (800u32, 600u32);
+
+        // Geometry: DTM window with the DSM surface composited over it — the
+        // exact sequence the fine worker runs.
+        let proj4 = dem_io::crs::tile_proj4(&dtm).expect("DTM CRS");
+        let (e, n) = dem_io::crs::from_wgs84(lat, lon, &proj4).expect("project");
+        let mut hm = extract_window(&dtm, (e, n), radius, 0).expect("DTM window");
+        let dsm_win = extract_window(&dsm, (e, n), radius, 0).expect("DSM window");
+        dem_io::composite_surface_over(&mut hm, &dsm_win, 6);
+        dem_io::clamp_nodata_to_sea(&mut hm);
+        let normals = terrain::compute_normals_vector_par(&hm);
+        let shadow = terrain::compute_shadow_vector_par_with_azimuth(
+            &hm,
+            180.0_f32.to_radians(),
+            45.0_f32.to_radians(),
+            200.0,
+        );
+        let ao = vec![1.0f32; hm.rows * hm.cols];
+
+        let ctx = render_gpu::GpuContext::new();
+        let mut scene = GpuScene::new(ctx, &hm, &normals, &shadow, &ao, width, height);
+
+        // Albedo: real ortho + land cover window, placed with the production
+        // placement function (georef stub → world rect over this heightmap).
+        let rgb_proj4 = dem_io::crs::tile_proj4(&rgb).expect("RGB CRS");
+        let centre = dem_io::crs::from_wgs84(lat, lon, &rgb_proj4).expect("project ortho");
+        let levels = dem_io::ifd_overview_levels(&rgb).expect("RGB levels");
+        let (rgb_ifd, rgb_scale) = select_overview_level(&levels, 0.75, radius, 8192);
+        let lc_levels = dem_io::ifd_overview_levels(&lc).expect("LC levels");
+        let lc_ifd = lc_levels
+            .iter()
+            .min_by(|a, b| {
+                (a.1 - rgb_scale)
+                    .abs()
+                    .partial_cmp(&(b.1 - rgb_scale).abs())
+                    .unwrap()
+            })
+            .map(|&(i, _)| i);
+        let win = dem_io::extract_color_window(&rgb, Some(&lc), centre, radius, rgb_ifd, lc_ifd)
+            .expect("color window");
+        let mips = render_gpu::gen_rgba_mip_bytes(&win.rgba, win.georef.cols, win.georef.rows);
+        let (ox, oy, ex, ey, rot) = cross_crs_world_origin_and_extent(&win.georef, &hm);
+        scene.upload_ortho_fine(
+            ox,
+            oy,
+            rot,
+            ex,
+            ey,
+            win.georef.cols as u32,
+            win.georef.rows as u32,
+            &win.rgba,
+            &mips,
+        );
+
+        // Camera 400 m above the valley floor, pitched down toward the north.
+        let cam_x = (e - hm.crs_origin_x) as f32;
+        let cam_y = (hm.crs_origin_y - n) as f32;
+        let gi = (cam_y as usize).min(hm.rows - 1) * hm.cols + (cam_x as usize).min(hm.cols - 1);
+        let ground = hm.data[gi];
+        let origin = [cam_x, cam_y, ground + 400.0];
+        let look_at = [cam_x, cam_y - 900.0, ground];
+
+        let ctx = scene.get_gpu_ctx().clone();
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        scene.dispatch_frame(
+            &mut enc,
+            origin,
+            look_at,
+            70.0,
+            width as f32 / height as f32,
+            [0.3, -0.5, 0.8],
+            1.0,      // step_m
+            20_000.0, // t_max
+            0,        // ao_mode off
+            1,        // shadows on
+            0,        // fog off — keep colors unmixed for the assertions
+            2,        // vat Mid
+            0,        // lod Ultra
+            0.0,      // no bicubic
+            0,        // align viz off
+            1,        // ortho_mode ON
+        );
+        // Readback: copy the BGRA output into a mappable staging buffer.
+        let out_size = (width * height * 4) as u64;
+        let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen_staging"),
+            size: out_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        enc.copy_buffer_to_buffer(scene.get_output_buffer(), 0, &staging, 0, out_size);
+        ctx.queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        let _ = ctx.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let bgra = slice.get_mapped_range().to_vec();
+        staging.unmap();
+
+        // BGRA → RGBA and save for human inspection.
+        let mut rgba_img = vec![0u8; bgra.len()];
+        for (dst, src) in rgba_img
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(bgra.as_chunks::<4>().0.iter())
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        image::RgbaImage::from_raw(width, height, rgba_img.clone())
+            .expect("image dims")
+            .save("/tmp/offscreen_dsm_ortho.png")
+            .expect("save png");
+        eprintln!("offscreen render saved to /tmp/offscreen_dsm_ortho.png");
+
+        // Sanity: the frame must contain terrain (not all sky) and the terrain
+        // must carry ortho color variety (not the flat procedural ramp, whose
+        // greens/grays are far less diverse than a photo mosaic).
+        let n_px = (width * height) as usize;
+        let sky = rgba_img
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[2] > p[0] + 30 && p[2] > 120)
+            .count();
+        assert!(
+            sky < n_px * 3 / 4,
+            "frame is mostly sky — camera placement or march broken ({sky}/{n_px})"
+        );
+        let mut distinct = std::collections::HashSet::new();
+        for p in rgba_img.as_chunks::<4>().0 {
+            distinct.insert((p[0] >> 3, p[1] >> 3, p[2] >> 3));
+        }
+        assert!(
+            distinct.len() > 300,
+            "terrain colors too uniform ({}) — ortho albedo likely not applied",
+            distinct.len()
+        );
     }
 }

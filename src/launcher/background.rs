@@ -103,7 +103,7 @@ pub fn draw_corner_marks(painter: &Painter) {
     let r = painter.clip_rect();
     let m = 24.0_f32;
     let s = 14.0_f32;
-    let stroke = egui::Stroke::new(1.0, Color32::from_rgba_premultiplied(90, 88, 84, 102));
+    let stroke = egui::Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(90, 88, 84, 102));
 
     // top-left
     painter.line_segment(
