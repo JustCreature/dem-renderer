@@ -26,6 +26,7 @@ use weezl::LzwStatus;
 use weezl::decode::Configuration as LzwConfiguration;
 
 use crate::DemError;
+use crate::samples::SampleKind;
 
 pub(crate) const COMPRESSION_LZW: u16 = 5;
 
@@ -78,7 +79,7 @@ pub(crate) fn read_byte_order(file: &mut File) -> Result<SampleByteOrder, DemErr
     }
 }
 
-/// Decode one LZW chunk of F32 samples.
+/// Decode one LZW chunk of elevation samples into `f32`.
 ///
 /// * `file` — opened on the source TIFF; this function seeks freely.
 /// * `offset`, `byte_count` — from `TileOffsets[i]` / `TileByteCounts[i]`
@@ -93,6 +94,7 @@ pub(crate) fn read_byte_order(file: &mut File) -> Result<SampleByteOrder, DemErr
 ///   edge chunks they may be smaller; the returned `Vec<f32>` trims to them to
 ///   match `Decoder::read_chunk`'s convention.
 /// * `predictor` — TIFF Predictor (1 = none, 2 = horizontal, 3 = floating-point).
+/// * `kind` — how one sample is stored (Int16 for SRTM-family tiles, Float32 for LiDAR).
 /// * `sample_order` — file byte order for Predictor 1/2 (Predictor 3 always
 ///   yields big-endian byte groups per TIFF Tech Note 3).
 // Args describe one TIFF chunk's geometry + decode parameters; each is a distinct input.
@@ -106,10 +108,11 @@ pub(crate) fn read_lzw_chunk_f32(
     actual_cols: usize,
     actual_rows: usize,
     predictor: u16,
+    kind: SampleKind,
     sample_order: SampleByteOrder,
 ) -> Result<Vec<f32>, DemError> {
-    const BPS: usize = 4;
-    let row_bytes = chunk_cols * BPS;
+    let bps = kind.bytes();
+    let row_bytes = chunk_cols * bps;
     let expected = encoded_rows * row_bytes;
 
     file.seek(SeekFrom::Start(offset))?;
@@ -158,7 +161,7 @@ pub(crate) fn read_lzw_chunk_f32(
         .into());
     }
 
-    apply_inverse_predictor(&mut decoded, chunk_cols, encoded_rows, predictor)?;
+    apply_inverse_predictor(&mut decoded, chunk_cols, predictor, kind, sample_order)?;
 
     // After Predictor 3 unwind each sample is a big-endian byte group (TIFF Tech
     // Note 3 step 1 reverses byte order before deinterleaving).  Predictor 1/2
@@ -170,43 +173,62 @@ pub(crate) fn read_lzw_chunk_f32(
     };
 
     let mut samples = Vec::with_capacity(actual_cols * actual_rows);
-    for r in 0..actual_rows {
-        let row_off = r * row_bytes;
-        for c in 0..actual_cols {
-            let b = row_off + c * BPS;
-            let bytes = [decoded[b], decoded[b + 1], decoded[b + 2], decoded[b + 3]];
-            samples.push(match effective_order {
-                SampleByteOrder::LittleEndian => f32::from_le_bytes(bytes),
-                SampleByteOrder::BigEndian => f32::from_be_bytes(bytes),
-            });
-        }
+    for row in decoded.chunks_exact(row_bytes).take(actual_rows) {
+        samples.extend(
+            row.chunks_exact(bps)
+                .take(actual_cols)
+                .map(|b| kind.decode(b, effective_order)),
+        );
     }
     Ok(samples)
 }
 
+/// Undo the TIFF predictor in place. `buf` holds whole rows of `chunk_cols` samples.
 fn apply_inverse_predictor(
     buf: &mut [u8],
     chunk_cols: usize,
-    chunk_rows: usize,
     predictor: u16,
+    kind: SampleKind,
+    order: SampleByteOrder,
 ) -> Result<(), DemError> {
-    const BPS: usize = 4;
-    let row_bytes = chunk_cols * BPS;
+    let bps = kind.bytes();
+    let row_bytes = chunk_cols * bps;
 
     match predictor {
         1 => Ok(()),
         2 => {
-            for r in 0..chunk_rows {
-                let row = &mut buf[r * row_bytes..(r + 1) * row_bytes];
-                for c in 1..chunk_cols {
-                    for b in 0..BPS {
-                        row[c * BPS + b] = row[c * BPS + b].wrapping_add(row[(c - 1) * BPS + b]);
+            // Differences are taken between whole samples, so the running sum has to
+            // carry from one byte of a sample into the next: 0x00FF + 0x0001 = 0x0100.
+            // Summing byte by byte would drop that carry.
+            macro_rules! undo_differences {
+                ($ty:ty) => {{
+                    const N: usize = size_of::<$ty>();
+                    for row in buf.chunks_exact_mut(row_bytes) {
+                        let mut acc: $ty = 0;
+                        for sample in row.chunks_exact_mut(N) {
+                            let raw = <[u8; N]>::try_from(&*sample).expect("N-byte chunk");
+                            match order {
+                                SampleByteOrder::LittleEndian => {
+                                    acc = acc.wrapping_add(<$ty>::from_le_bytes(raw));
+                                    sample.copy_from_slice(&acc.to_le_bytes());
+                                }
+                                SampleByteOrder::BigEndian => {
+                                    acc = acc.wrapping_add(<$ty>::from_be_bytes(raw));
+                                    sample.copy_from_slice(&acc.to_be_bytes());
+                                }
+                            }
+                        }
                     }
-                }
+                }};
+            }
+            match bps {
+                2 => undo_differences!(u16),
+                4 => undo_differences!(u32),
+                _ => undo_differences!(u64),
             }
             Ok(())
         }
-        3 => {
+        3 if kind.is_float() => {
             // TIFF Tech Note 3 — floating-point predictor.
             //   Encoder: reverse each sample's byte order → deinterleave bytes
             //   across the row (all MSBs first, then second-MSBs, …) → take
@@ -214,21 +236,20 @@ fn apply_inverse_predictor(
             //   Decoder reverses: per-byte prefix sum → re-interleave bytes →
             //   each sample is now a big-endian byte group.
             let mut tmp = vec![0u8; row_bytes];
-            for r in 0..chunk_rows {
-                let row = &mut buf[r * row_bytes..(r + 1) * row_bytes];
+            for row in buf.chunks_exact_mut(row_bytes) {
                 for i in 1..row.len() {
                     row[i] = row[i].wrapping_add(row[i - 1]);
                 }
                 for c in 0..chunk_cols {
-                    for b in 0..BPS {
-                        tmp[c * BPS + b] = row[b * chunk_cols + c];
+                    for b in 0..bps {
+                        tmp[c * bps + b] = row[b * chunk_cols + c];
                     }
                 }
                 row.copy_from_slice(&tmp);
             }
             Ok(())
         }
-        _ => Err(format!("unsupported TIFF predictor: {predictor}").into()),
+        _ => Err(format!("unsupported TIFF predictor {predictor} for {kind:?} samples").into()),
     }
 }
 
@@ -324,6 +345,7 @@ mod tests {
                 cols as usize,
                 actual_rows,
                 predictor,
+                SampleKind::F32,
                 order,
             )
             .unwrap();
@@ -367,6 +389,7 @@ mod tests {
             cols as usize,
             rows as usize,
             predictor,
+            SampleKind::F32,
             order,
         );
         match result {
@@ -404,6 +427,7 @@ mod tests {
             cols as usize,
             rows as usize,
             predictor,
+            SampleKind::F32,
             order,
         );
         assert!(result.is_err(), "expected short-read error, got {result:?}");
@@ -455,7 +479,14 @@ mod tests {
             .collect();
         let mut encoded = encode_predictor3(&samples, cols, rows);
 
-        apply_inverse_predictor(&mut encoded, cols, rows, 3).unwrap();
+        apply_inverse_predictor(
+            &mut encoded,
+            cols,
+            3,
+            SampleKind::F32,
+            SampleByteOrder::LittleEndian,
+        )
+        .unwrap();
 
         // After inverse predictor 3, each 4-byte group is the big-endian sample.
         const BPS: usize = 4;
@@ -470,45 +501,49 @@ mod tests {
         }
     }
 
-    #[test]
-    fn predictor2_horizontal_round_trip() {
-        // Construct a row where each sample's bytes are the per-byte sum of
-        // the previous sample's bytes plus an arbitrary delta, then check
-        // apply_inverse_predictor recovers the original.
-        let cols = 6usize;
-        let rows = 2usize;
-        const BPS: usize = 4;
-
-        let samples: Vec<[u8; BPS]> = (0..(cols * rows))
-            .map(|i| {
-                let i = i as u32;
-                [
-                    (i & 0xff) as u8,
-                    ((i >> 8) & 0xff) as u8,
-                    ((i >> 16) & 0xff) as u8,
-                    ((i >> 24) & 0xff) as u8,
-                ]
+    /// Horizontal differencing of whole 32-bit samples, as libtiff writes it.
+    fn encode_predictor2_u32(samples: &[u32], cols: usize, order: SampleByteOrder) -> Vec<u8> {
+        samples
+            .chunks_exact(cols)
+            .flat_map(|row| {
+                let mut prev = 0u32;
+                row.iter()
+                    .flat_map(|&s| {
+                        let diff = s.wrapping_sub(prev);
+                        prev = s;
+                        match order {
+                            SampleByteOrder::LittleEndian => diff.to_le_bytes(),
+                            SampleByteOrder::BigEndian => diff.to_be_bytes(),
+                        }
+                    })
+                    .collect::<Vec<u8>>()
             })
-            .collect();
+            .collect()
+    }
 
-        // Encode predictor 2 (horizontal): differences taken per sample.
-        let mut encoded = vec![0u8; cols * rows * BPS];
-        for r in 0..rows {
-            let row_off = r * cols * BPS;
-            // First sample stored verbatim.
-            encoded[row_off..row_off + BPS].copy_from_slice(&samples[r * cols]);
-            for c in 1..cols {
-                for b in 0..BPS {
-                    encoded[row_off + c * BPS + b] =
-                        samples[r * cols + c][b].wrapping_sub(samples[r * cols + c - 1][b]);
-                }
-            }
-        }
+    #[test]
+    fn predictor2_carries_between_the_bytes_of_a_sample() {
+        // Neighbouring f32 elevations differ in every byte, so undoing the predictor
+        // only works if the sum carries across byte boundaries.
+        let cols = 6usize;
+        let elevations: Vec<f32> = (0..cols * 2).map(|i| 1999.5 + i as f32 * 3.7).collect();
+        let bits: Vec<u32> = elevations.iter().map(|v| v.to_bits()).collect();
 
-        apply_inverse_predictor(&mut encoded, cols, rows, 2).unwrap();
-        for i in 0..(cols * rows) {
-            let got = &encoded[i * BPS..(i + 1) * BPS];
-            assert_eq!(got, &samples[i]);
+        for order in [SampleByteOrder::LittleEndian, SampleByteOrder::BigEndian] {
+            let mut buf = encode_predictor2_u32(&bits, cols, order);
+            apply_inverse_predictor(&mut buf, cols, 2, SampleKind::F32, order).unwrap();
+            let got: Vec<f32> = buf
+                .chunks_exact(4)
+                .map(|b| SampleKind::F32.decode(b, order))
+                .collect();
+            assert_eq!(got, elevations, "{order:?}");
         }
+    }
+
+    #[test]
+    fn floating_point_predictor_is_rejected_for_integers() {
+        let mut buf = vec![0u8; 8];
+        let order = SampleByteOrder::LittleEndian;
+        assert!(apply_inverse_predictor(&mut buf, 4, 3, SampleKind::I16, order).is_err());
     }
 }
