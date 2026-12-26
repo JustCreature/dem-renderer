@@ -47,7 +47,18 @@ enum Screen {
 struct LoadProgress {
     frac: f32,
     label: String,
-    prepared: Option<crate::viewer::PreparedScene>,
+    /// Set in the last message: the scene, or why it could not be loaded.
+    outcome: Option<Result<crate::viewer::PreparedScene, String>>,
+}
+
+/// The text of a caught panic, for the loading screen.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    let text = payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown error".to_string());
+    format!("Loading stopped unexpectedly.\n{text}")
 }
 
 pub struct LauncherApp {
@@ -72,7 +83,8 @@ pub struct LauncherApp {
     load_rx: Option<mpsc::Receiver<LoadProgress>>,
     load_progress: f32,
     load_status: String,
-    prepared: Option<crate::viewer::PreparedScene>,
+    /// Why the last load failed; shown on the loading screen until the user goes back.
+    load_error: Option<String>,
 
     // Download phase
     dl_rx: Option<mpsc::Receiver<DownloadProgress>>,
@@ -97,7 +109,7 @@ impl LauncherApp {
             load_rx: None,
             load_progress: 0.0,
             load_status: String::from("Preparing…"),
-            prepared: None,
+            load_error: None,
             dl_rx: None,
             dl_cancel: None,
             dl_progress: None,
@@ -180,6 +192,7 @@ impl LauncherApp {
         self.screen = Screen::Loading;
         self.load_progress = 0.0;
         self.load_status = "Reading terrain data…".to_string();
+        self.load_error = None;
 
         let (tx, rx) = mpsc::channel::<LoadProgress>();
         self.load_rx = Some(rx);
@@ -215,69 +228,71 @@ impl LauncherApp {
         let vram_budget = self.settings.vram_budget;
 
         std::thread::spawn(move || {
-            let prepared = if is_demo {
-                crate::viewer::scene_init::prepare_demo_scene_with_ctx(
-                    ctx,
-                    &demo_cfg,
-                    WINDOW_W,
-                    WINDOW_H,
-                    |frac, label| {
-                        let _ = tx.send(LoadProgress {
-                            frac,
-                            label: label.to_string(),
-                            prepared: None,
-                        });
-                    },
-                )
-            } else {
-                crate::viewer::scene_init::prepare_scene_with_ctx(
-                    ctx,
-                    &tile_path,
-                    WINDOW_W,
-                    WINDOW_H,
-                    DEFAULT_CAM_LAT,
-                    DEFAULT_CAM_LON,
-                    vram_budget,
-                    |frac, label| {
-                        let _ = tx.send(LoadProgress {
-                            frac,
-                            label: label.to_string(),
-                            prepared: None,
-                        });
-                    },
-                )
+            let report = |frac: f32, label: &str| {
+                let _ = tx.send(LoadProgress {
+                    frac,
+                    label: label.to_string(),
+                    outcome: None,
+                });
             };
+            // A panic would end this thread without a word and leave the loading screen
+            // waiting forever, so turn it into an error message as well.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if is_demo {
+                    crate::viewer::scene_init::prepare_demo_scene_with_ctx(
+                        ctx, &demo_cfg, WINDOW_W, WINDOW_H, report,
+                    )
+                } else {
+                    crate::viewer::scene_init::prepare_scene_with_ctx(
+                        ctx,
+                        &tile_path,
+                        WINDOW_W,
+                        WINDOW_H,
+                        DEFAULT_CAM_LAT,
+                        DEFAULT_CAM_LON,
+                        vram_budget,
+                        report,
+                    )
+                }
+            }))
+            .unwrap_or_else(|payload| Err(panic_message(payload)));
             let _ = tx.send(LoadProgress {
                 frac: 1.0,
                 label: "Ready".to_string(),
-                prepared: Some(prepared),
+                outcome: Some(outcome),
             });
         });
     }
 
-    fn poll_loading(&mut self, el: &ActiveEventLoop) {
+    fn poll_loading(&mut self) {
         let Some(rx) = &self.load_rx else { return };
-        let mut latest = None;
+        let mut outcome = None;
         while let Ok(msg) = rx.try_recv() {
-            latest = Some(msg);
-        }
-        if let Some(msg) = latest {
             self.load_progress = msg.frac;
-            self.load_status = msg.label.clone();
-            if let Some(p) = msg.prepared {
-                self.prepared = Some(p);
+            self.load_status = msg.label;
+            outcome = msg.outcome;
+        }
+        match outcome {
+            Some(Ok(prepared)) => {
+                self.load_rx = None;
+                self.finish_start(prepared);
             }
-            if msg.frac >= 1.0 {
-                self.finish_start(el);
+            Some(Err(e)) => {
+                eprintln!("{e}");
+                self.load_rx = None;
+                self.load_error = Some(e);
             }
+            None => {}
         }
     }
 
-    fn finish_start(&mut self, _el: &ActiveEventLoop) {
-        let prepared = self
-            .prepared
-            .take()
-            .expect("terrain not loaded before finish_start");
+    /// Leave the loading screen after a failed load.
+    fn dismiss_load_error(&mut self) {
+        self.load_error = None;
+        self.screen = Screen::Main;
+    }
+
+    fn finish_start(&mut self, prepared: crate::viewer::PreparedScene) {
         // Extract the surface BEFORE dropping EguiRenderer so the platform surface
         // (CAMetalLayer / VkSurfaceKHR) stays alive for the viewer to reconfigure.
         let surface = self
@@ -308,7 +323,12 @@ impl LauncherApp {
 
         match self.screen {
             Screen::Main => match code {
-                KeyCode::Enter | KeyCode::NumpadEnter => self.begin_loading(el),
+                // Same condition as the Start row, which is greyed out without a source.
+                KeyCode::Enter | KeyCode::NumpadEnter
+                    if self.settings.selected_view != SelectedView::None =>
+                {
+                    self.begin_loading(el)
+                }
                 KeyCode::Escape => {
                     self.outcome = Some(LauncherOutcome::Exit);
                     el.exit();
@@ -322,7 +342,11 @@ impl LauncherApp {
                     self.screen = Screen::Main;
                 }
             }
-            Screen::Loading => {}
+            Screen::Loading => {
+                if code == KeyCode::Escape && self.load_error.is_some() {
+                    self.dismiss_load_error();
+                }
+            }
         }
 
         if let Some(w) = &self.window {
@@ -431,7 +455,7 @@ impl ApplicationHandler for LauncherApp {
 
             WindowEvent::RedrawRequested => {
                 if self.screen == Screen::Loading {
-                    self.poll_loading(el);
+                    self.poll_loading();
                 }
                 self.poll_download();
 
@@ -453,6 +477,7 @@ impl ApplicationHandler for LauncherApp {
                 let settings = &mut self.settings;
                 let load_progress = self.load_progress;
                 let load_status = self.load_status.clone();
+                let load_error = self.load_error.clone();
                 // For the SelectDem screen: show the chosen filename and a reset button
                 // only when the user has picked something other than the bundled default.
                 let tile_5m_is_custom =
@@ -468,6 +493,7 @@ impl ApplicationHandler for LauncherApp {
                 let mut main_evt: Option<main_menu::MainMenuEvent> = None;
                 let mut sel_evt: Option<select_dem::SelectDemEvent> = None;
                 let mut back_clicked = false;
+                let mut load_error_dismissed = false;
                 let mut dl_card_evt: Option<DownloadCardEvent> = None;
 
                 egui_renderer.render(window, |ctx| {
@@ -578,7 +604,12 @@ impl ApplicationHandler for LauncherApp {
                                             screens::settings::show(ui, settings);
                                         }
                                         Screen::Loading => {
-                                            loading::show(ui, load_progress, &load_status);
+                                            if let Some(error) = &load_error {
+                                                load_error_dismissed =
+                                                    loading::show_error(ui, error);
+                                            } else {
+                                                loading::show(ui, load_progress, &load_status);
+                                            }
                                         }
                                     }
 
@@ -687,6 +718,9 @@ impl ApplicationHandler for LauncherApp {
                         self.settings.save();
                     }
                     self.screen = Screen::Main;
+                }
+                if load_error_dismissed {
+                    self.dismiss_load_error();
                 }
                 if let Some(e) = main_evt {
                     self.handle_main_event(e, el);

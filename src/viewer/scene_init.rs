@@ -39,21 +39,44 @@ pub(super) fn compute_ao_cropped(hm: &Heightmap, cam_x: f64, cam_y: f64) -> Vec<
 
 /// Initial scene for demo mode: loads an N×M Copernicus grid from `demo_view.base_tile_paths`,
 /// then also builds the overview cache for each close tile so the close worker starts fast.
+///
+/// `Err` carries a message for the loading screen.
 pub(crate) fn prepare_demo_scene_with_ctx(
     gpu_ctx: GpuContext,
     demo_view: &crate::launcher::config::DemoViewConfig,
     width: u32,
     height: u32,
     report: impl Fn(f32, &str),
-) -> crate::viewer::PreparedScene {
+) -> Result<crate::viewer::PreparedScene, String> {
     let cam_lat = demo_view.camera_lat;
     let cam_lon = demo_view.camera_lon;
 
     report(0.10, "Reading terrain data…");
     let t0 = std::time::Instant::now();
-    let mut hm = load_grid_from_paths(&demo_view.base_tile_paths, |p| {
-        dem_io::parse_geotiff_auto(p).ok()
-    });
+    // A few missing tiles only leave gaps in the grid, but without any there is nothing
+    // to show — tell the user which file failed and why.
+    let mut tiles = std::collections::HashMap::new();
+    let mut first_err = None;
+    for path in &demo_view.base_tile_paths {
+        match dem_io::parse_geotiff_auto(path) {
+            Ok(hm) => {
+                tiles.insert(path.clone(), hm);
+            }
+            Err(e) => {
+                let msg = format!("{}: {e}", path.display());
+                eprintln!("[demo] base tile not loaded — {msg}");
+                first_err.get_or_insert(msg);
+            }
+        }
+    }
+    if tiles.is_empty() {
+        return Err(format!(
+            "None of the base tiles of the demo view could be loaded.\n{}",
+            first_err.unwrap_or_else(|| "The list of base tiles is empty.".to_string())
+        ));
+    }
+    let tiles = std::cell::RefCell::new(tiles);
+    let mut hm = load_grid_from_paths(&demo_view.base_tile_paths, |p| tiles.borrow_mut().remove(p));
     dem_io::clamp_nodata_to_sea(&mut hm);
     let n_tiles = demo_view.base_tile_paths.len();
     let (raw_cols, raw_rows) = (hm.cols, hm.rows);
@@ -107,14 +130,14 @@ pub(crate) fn prepare_demo_scene_with_ctx(
         height,
     );
 
-    crate::viewer::PreparedScene {
+    Ok(crate::viewer::PreparedScene {
         scene,
         hm,
         lat_rad,
         width,
         height,
         cache_path: None,
-    }
+    })
 }
 
 /// Like `prepare_scene` but reuses an existing `GpuContext` (for seamless surface handoff)
@@ -123,6 +146,8 @@ pub(crate) fn prepare_demo_scene_with_ctx(
 /// `vram_budget` drives the initial base-tier extract radius so a Low preset doesn't read
 /// a 90 km window only to crop it. The adapter-derived `gpu_ctx.vram_class` is logged for
 /// context but the user's choice always wins.
+///
+/// `Err` carries a message for the loading screen.
 // Args are the distinct scene-preparation inputs (paths, camera, settings, gpu ctx).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_scene_with_ctx(
@@ -134,9 +159,14 @@ pub(crate) fn prepare_scene_with_ctx(
     cam_lon: f64,
     vram_budget: crate::launcher::config::VramBudget,
     report: impl Fn(f32, &str),
-) -> crate::viewer::PreparedScene {
+) -> Result<crate::viewer::PreparedScene, String> {
     let (mut hm, cache_path) = {
-        let proj4 = dem_io::crs::tile_proj4(tile_path).expect("failed to resolve CRS from tile");
+        let proj4 = dem_io::crs::tile_proj4(tile_path).map_err(|e| {
+            format!(
+                "Could not read the coordinate system of {}.\n{e}",
+                tile_path.display()
+            )
+        })?;
         let is_geo = dem_io::crs::is_geographic(&proj4);
 
         if is_geo {
@@ -147,7 +177,7 @@ pub(crate) fn prepare_scene_with_ctx(
             report(0.50, "Reading terrain data…");
             let t0 = std::time::Instant::now();
             let hm = dem_io::parse_geotiff_auto(tile_path)
-                .expect("parse_geotiff_auto failed — check tile path");
+                .map_err(|e| format!("Could not load tile {}.\n{e}", tile_path.display()))?;
             println!(
                 "geographic tile: {}×{} at {:.4}°/px ({:.1}m/px)  ({:.2?})",
                 hm.cols,
@@ -247,13 +277,10 @@ pub(crate) fn prepare_scene_with_ctx(
                     Err(parse_err) => {
                         let first =
                             first_err.unwrap_or_else(|| format!("extract_window: {last_err}"));
-                        let full = format!(
+                        return Err(format!(
                             "Could not load tile {}.\n  First failure: {first}\n  Final fallback (parse_geotiff_auto): {parse_err}",
                             tile_path.display()
-                        );
-                        eprintln!("{full}");
-                        report(1.0, &full);
-                        panic!("{full}");
+                        ));
                     }
                 },
             };
@@ -321,12 +348,12 @@ pub(crate) fn prepare_scene_with_ctx(
         height,
     );
 
-    crate::viewer::PreparedScene {
+    Ok(crate::viewer::PreparedScene {
         scene,
         hm,
         lat_rad,
         width,
         height,
         cache_path,
-    }
+    })
 }
