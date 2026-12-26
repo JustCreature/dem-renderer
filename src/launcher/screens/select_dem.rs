@@ -92,7 +92,7 @@ pub fn show(
     let (_, p) = ui.allocate_painter(vec2(ui.available_width(), 1.0), Sense::hover());
     p.line_segment(
         [p.clip_rect().left_top(), p.clip_rect().right_top()],
-        Stroke::new(1.0, HAIRLINE),
+        Stroke::new(1.0_f32, HAIRLINE),
     );
 
     if *modal_open && let Some(e) = show_download_modal(ui, modal_open, tiles_dir, cache_key) {
@@ -131,7 +131,7 @@ fn show_download_modal(
         .show(ui.ctx(), |ui| {
             egui::Frame::NONE
                 .fill(Color32::from_rgba_premultiplied(18, 18, 20, 245))
-                .stroke(egui::Stroke::new(1.0, PANEL_BORDER))
+                .stroke(egui::Stroke::new(1.0_f32, PANEL_BORDER))
                 .inner_margin(egui::Margin::symmetric(30, 28))
                 .show(ui, |ui| {
                     ui.set_width(modal_w - 60.0);

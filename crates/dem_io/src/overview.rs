@@ -2,12 +2,13 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use tiff::decoder::{Decoder, DecodingResult, Limits};
+use tiff::decoder::{Decoder, Limits};
 use tiff::encoder::{TiffEncoder, colortype};
 use tiff::tags::Tag;
 
 use crate::crs;
 use crate::lzw_lenient;
+use crate::samples::{SampleKind, samples_to_f32};
 use crate::{DemError, Heightmap};
 
 const NODATA: f32 = -9999.0;
@@ -40,6 +41,7 @@ pub(crate) fn build_downsampled(
     let (full_cols_u32, full_rows_u32) = decoder.dimensions()?;
     let full_cols = full_cols_u32 as usize;
     let full_rows = full_rows_u32 as usize;
+    let sample_kind = SampleKind::from_decoder(&mut decoder)?;
 
     let scale_tag = decoder.get_tag(Tag::Unknown(33550))?.into_f64_vec()?;
     let tiepoint = decoder.get_tag(Tag::Unknown(33922))?.into_f64_vec()?;
@@ -123,13 +125,11 @@ pub(crate) fn build_downsampled(
                     actual_tw,
                     actual_th,
                     predictor,
+                    sample_kind,
                     lzw_byte_order,
                 )?
             } else {
-                match decoder.read_chunk(index)? {
-                    DecodingResult::F32(v) => v,
-                    _ => return Err("expected F32 tile in source GeoTIFF".into()),
-                }
+                samples_to_f32(decoder.read_chunk(index)?)?
             };
 
             for local_r in 0..(tile_row1 - tile_row0) {

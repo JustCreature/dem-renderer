@@ -9,8 +9,8 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-use dem_io::{crs, ensure_overview_cache, ifd_scales, parse_geotiff_auto};
-use tiff::encoder::{TiffEncoder, colortype};
+use dem_io::{crs, ensure_overview_cache, extract_window, ifd_scales, parse_geotiff_auto};
+use tiff::encoder::{Compression, Predictor, TiffEncoder, TiffValue, colortype};
 use tiff::tags::Tag;
 
 /// Write a minimal single-IFD Float32 GeoTIFF with the geo-tags the reader needs:
@@ -24,9 +24,35 @@ fn write_min_geotiff(
     geo_key_dir: &[u16],
     data: &[f32],
 ) {
+    write_geotiff_as::<colortype::Gray32Float>(
+        path,
+        (cols, rows),
+        scale,
+        origin,
+        geo_key_dir,
+        (Compression::Uncompressed, Predictor::None),
+        data,
+    );
+}
+
+/// Same, for any sample format and compression.
+fn write_geotiff_as<C: colortype::ColorType>(
+    path: &Path,
+    (cols, rows): (u32, u32),
+    scale: (f64, f64),
+    origin: (f64, f64),
+    geo_key_dir: &[u16],
+    (compression, predictor): (Compression, Predictor),
+    data: &[C::Inner],
+) where
+    [C::Inner]: TiffValue,
+{
     let file = File::create(path).unwrap();
-    let mut enc = TiffEncoder::new(BufWriter::new(file)).unwrap();
-    let mut img = enc.new_image::<colortype::Gray32Float>(cols, rows).unwrap();
+    let mut enc = TiffEncoder::new(BufWriter::new(file))
+        .unwrap()
+        .with_compression(compression)
+        .with_predictor(predictor);
+    let mut img = enc.new_image::<C>(cols, rows).unwrap();
     img.encoder()
         .write_tag(Tag::Unknown(33550), &[scale.0, scale.1, 0.0_f64][..])
         .unwrap();
@@ -170,4 +196,99 @@ fn no_cache_built_for_coarse_single_ifd_source() {
     );
     let result = ensure_overview_cache(&src, |_, _| {}).unwrap();
     assert!(result.is_none(), "coarse source must not get a cache");
+}
+
+/// Encodings an Int16 DEM ships in. LZW goes through our own chunk reader, the rest
+/// through the tiff crate, so both have to understand Int16.
+const INT16_ENCODINGS: [(&str, Compression, Predictor); 3] = [
+    ("raw", Compression::Uncompressed, Predictor::None),
+    ("lzw", Compression::Lzw, Predictor::None),
+    ("lzw_predictor2", Compression::Lzw, Predictor::Horizontal),
+];
+
+/// SRTM-style Int16 elevations: they cross byte boundaries (…255, 256…), go below sea
+/// level and contain one -32768 void.
+fn int16_ramp(cols: u32, rows: u32) -> Vec<i16> {
+    let mut data: Vec<i16> = (0..(rows * cols) as i16).map(|i| i * 7 - 300).collect();
+    data[5] = i16::MIN;
+    data
+}
+
+#[test]
+fn int16_geographic_tile_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cols, rows) = (24, 24);
+    let data = int16_ramp(cols, rows);
+    for (name, compression, predictor) in INT16_ENCODINGS {
+        let path = dir.path().join(format!("srtm_{name}.tif"));
+        write_geotiff_as::<colortype::GrayI16>(
+            &path,
+            (cols, rows),
+            (0.000_833_333, 0.000_833_333),
+            (11.0, 47.0),
+            &geographic_dir(4326),
+            (compression, predictor),
+            &data,
+        );
+        let hm = parse_geotiff_auto(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (px, (&got, &want)) in hm.data.iter().zip(&data).enumerate() {
+            if want != i16::MIN {
+                assert_eq!(got, f32::from(want), "{name}, pixel {px}");
+            }
+        }
+        assert!(hm.data[5] > -1000.0, "{name}: the void must be filled");
+    }
+}
+
+#[test]
+fn int16_projected_tile_streams_and_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cols, rows) = (64, 64);
+    let data = int16_ramp(cols, rows);
+    let origin = (4_400_000.0, 2_700_000.0);
+    for (name, compression, predictor) in INT16_ENCODINGS {
+        let path = dir.path().join(format!("proj_{name}.tif"));
+        write_geotiff_as::<colortype::GrayI16>(
+            &path,
+            (cols, rows),
+            (10.0, 10.0),
+            origin,
+            &projected_dir(3035),
+            (compression, predictor),
+            &data,
+        );
+
+        // The streaming tiers read windows…
+        let centre = (origin.0 + 320.0, origin.1 - 320.0);
+        let hm = extract_window(&path, centre, 320.0, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((hm.cols, hm.rows), (64, 64));
+        assert_eq!(hm.data[5], hm.nodata, "{name}: void becomes NoData");
+        for (px, (&got, &want)) in hm.data.iter().zip(&data).enumerate() {
+            if want != i16::MIN && want != 0 {
+                assert_eq!(got, f32::from(want), "{name}, pixel {px}");
+            }
+        }
+
+        // …and a 10 m single-IFD source also gets a downsampled cache.
+        let cache =
+            ensure_overview_cache(&path, |_, _| {}).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(cache.is_some(), "{name}");
+    }
+}
+
+#[test]
+fn pictures_are_rejected_with_a_message_that_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.tif");
+    write_geotiff_as::<colortype::RGB8>(
+        &path,
+        (4, 4),
+        (10.0, 10.0),
+        (4_400_000.0, 2_700_000.0),
+        &projected_dir(3035),
+        (Compression::Uncompressed, Predictor::None),
+        &[128u8; 4 * 4 * 3],
+    );
+    let err = parse_geotiff_auto(&path).unwrap_err().to_string();
+    assert!(err.contains("3 band(s) of 8-bit"), "got: {err}");
 }

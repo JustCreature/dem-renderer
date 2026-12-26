@@ -107,7 +107,7 @@ pub fn show(ui: &mut Ui, settings: &mut LauncherSettings) {
     let (_, p) = ui.allocate_painter(vec2(ui.available_width(), 1.0), Sense::hover());
     p.line_segment(
         [p.clip_rect().left_top(), p.clip_rect().right_top()],
-        Stroke::new(1.0, HAIRLINE),
+        Stroke::new(1.0_f32, HAIRLINE),
     );
 }
 
@@ -116,7 +116,7 @@ fn opt_row(ui: &mut Ui, num: &str, label: &str, control: impl FnOnce(&mut Ui)) {
     let (_, p) = ui.allocate_painter(vec2(ui.available_width(), 1.0), Sense::hover());
     p.line_segment(
         [p.clip_rect().left_top(), p.clip_rect().right_top()],
-        Stroke::new(1.0, HAIRLINE),
+        Stroke::new(1.0_f32, HAIRLINE),
     );
 
     ui.horizontal(|ui| {
@@ -148,7 +148,7 @@ fn opt_row_with_info(
     let (_, p) = ui.allocate_painter(vec2(ui.available_width(), 1.0), Sense::hover());
     p.line_segment(
         [p.clip_rect().left_top(), p.clip_rect().right_top()],
-        Stroke::new(1.0, HAIRLINE),
+        Stroke::new(1.0_f32, HAIRLINE),
     );
 
     ui.horizontal(|ui| {

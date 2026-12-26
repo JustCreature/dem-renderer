@@ -1,11 +1,12 @@
 use std::fs::File;
 use std::path::Path;
-use tiff::decoder::{Decoder, DecodingResult, Limits};
+use tiff::decoder::{Decoder, Limits};
 use tiff::tags::Tag;
 
 use crate::crs;
 use crate::heightmap::fill_nodata;
 use crate::lzw_lenient;
+use crate::samples::{SampleKind, samples_to_f32};
 use crate::{DemError, Heightmap};
 
 /// Returns ModelPixelScaleTag[0] from a GeoTIFF, or 0.0 on failure.
@@ -76,11 +77,9 @@ pub fn parse_geotiff_auto(path: &Path) -> Result<Heightmap, DemError> {
             )
         };
 
-    let img = decoder.read_image()?;
-    let raw: Vec<f32> = match img {
-        DecodingResult::F32(v) => v,
-        _ => return Err("expected F32 image".into()),
-    };
+    // Reject pictures (RGB, 8-bit) up front with a message that names the format.
+    SampleKind::from_decoder(&mut decoder)?;
+    let raw = samples_to_f32(decoder.read_image()?)?;
 
     // From the earlier analysis: NaN and values < -1000 are either tile padding or voids:
     const NODATA: f32 = -9999.0;
@@ -237,6 +236,7 @@ pub fn extract_window(
     // Seek to the requested IFD level for pixel data and actual dimensions.
     decoder.seek_to_image(ifd_level)?;
     let (cols, rows): (u32, u32) = decoder.dimensions()?;
+    let sample_kind = SampleKind::from_decoder(&mut decoder)?;
 
     // Scale for this overview level: IFD-0 scale × (full_dim / ifd_dim).
     // Integer overview sizes may be ceil(full/2^n), so use the actual ratio instead of 2^n.
@@ -322,13 +322,11 @@ pub fn extract_window(
                     actual_tw,
                     actual_th,
                     predictor,
+                    sample_kind,
                     lzw_byte_order,
                 )?
             } else {
-                match decoder.read_chunk(index)? {
-                    DecodingResult::F32(v) => v,
-                    _ => return Err("expected F32 tile".into()),
-                }
+                samples_to_f32(decoder.read_chunk(index)?)?
             };
 
             let col_start = tile_col0.max(px0);
