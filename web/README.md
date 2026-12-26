@@ -68,8 +68,8 @@ trunk build --release --public-url /<repo-name>/
   sweep. Baked AO stays uniform; the 16-azimuth sweep is too slow per load.
 - **Viewer:** the shell builds a `viewer_core::ViewerCore` in `TierSetup::Static` and
   supplies the two platform adapters: `RayonSpawner` (worker loops on the rayon pool) and
-  `NoTileSource` (a stub, since nothing streams yet). Rendering is on demand, at half the
-  page resolution (see the canvas CSS in `index.html`).
+  `NoTileSource` (a stub, since nothing streams yet). Rendering is on demand, one pixel per
+  CSS pixel (see the canvas CSS in `index.html`).
 - **Limits:** the base tier's 4-byte-per-cell buffers must stay under WebGPU's default
   128 MB storage-binding limit, hence the 5120 px crop.
 

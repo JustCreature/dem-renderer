@@ -51,17 +51,6 @@ pub use wasm_bindgen_rayon::init_thread_pool;
 /// iterate across the whole world on integrated GPUs.
 const WEB_T_MAX: f32 = 80_000.0;
 
-/// Current browser viewport in CSS pixels. We deliberately render at CSS resolution
-/// (NOT × devicePixelRatio): the canvas still fills the page (CSS `100vw/100vh` upscales
-/// the buffer), but on a 2× retina display this raymarches a quarter of the pixels, which
-/// keeps the frame rate high. Falls back to a sane size if the DOM query fails.
-fn page_size() -> (u32, u32) {
-    let win = web_sys::window().expect("no window");
-    let w = win.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(960.0);
-    let h = win.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(600.0);
-    ((w as u32).max(1), (h as u32).max(1))
-}
-
 // ── platform adapters ───────────────────────────────────────────────────────
 
 /// `viewer_core::Spawner` backed by the global rayon pool. Each worker loop blocks on
@@ -206,14 +195,12 @@ impl ApplicationHandler for App {
         }
         self.inner.borrow_mut().initializing = true;
 
-        let (init_w, init_h) = page_size();
         let attrs: WindowAttributes = {
             use winit::platform::web::WindowAttributesExtWebSys;
             WindowAttributes::default()
                 .with_title("DEM Renderer (web)")
-                // Start at the full viewport; the canvas CSS (100vw/100vh in index.html) plus
-                // winit's ResizeObserver keep it tracking the page as it resizes.
-                .with_inner_size(winit::dpi::PhysicalSize::new(init_w, init_h))
+                // No size here: winit would write it onto the canvas in pixels and override
+                // the CSS in index.html, which makes the canvas fill the page.
                 .with_append(true) // append the canvas to <body>
         };
         let window = Arc::new(el.create_window(attrs).expect("create window"));
@@ -428,8 +415,8 @@ fn build_viewer(boot: Boot, loaded: Loaded) -> ViewerCore {
         t_max: WEB_T_MAX,
         // On-demand: only render while interacting, so an idle view frees the GPU for the
         // browser compositor. (Continuous rendering at full-page resolution saturated the
-        // GPU and stalled the whole UI, cursor included.) Combined with the half-resolution
-        // canvas (see index.html), interaction stays smooth because each frame is cheap.
+        // GPU and stalled the whole UI, cursor included.) Combined with the reduced
+        // resolution (see index.html), interaction stays smooth because each frame is cheap.
         continuous_render: false,
     };
 

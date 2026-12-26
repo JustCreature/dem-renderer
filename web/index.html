@@ -61,21 +61,29 @@
       pointer-events: none;
     }
 
-    /* Render at half resolution, then scale 2× to fill the page. winit's web backend
-       sizes the canvas backing store from its CSS *layout* box (× devicePixelRatio), and
-       CSS transforms don't change the layout box — so laying the canvas out at 50vw/50vh
-       and visually scaling it 2× makes the raymarcher render a quarter of the pixels while
-       still covering the whole viewport. The browser upscales the result for free during
-       compositing. This is the main lever for fps; raise the divisor (e.g. 100/3 vw +
-       scale(3)) to go lighter, or use 100vw + no transform for native-resolution sharpness. */
+    /* Render one pixel per CSS pixel and let the browser scale the result up to the
+       resolution of the screen: on a 2× display the raymarcher then draws a quarter of the
+       pixels. winit sizes the canvas backing store from its CSS *layout* box
+       (× devicePixelRatio), and CSS transforms don't change the layout box — so the canvas
+       is laid out smaller by the pixel ratio and visually scaled back to fill the page.
+       This is the main lever for fps: multiply --render-scale to go lighter, or set it
+       to 1 for native-resolution sharpness. */
     canvas {
       display: block;
-      width: 50vw;
-      height: 50vh;
-      transform: scale(2);
+      width: calc(100vw / var(--render-scale, 1));
+      height: calc(100vh / var(--render-scale, 1));
+      transform: scale(var(--render-scale, 1));
       transform-origin: top left;
     }
   </style>
+  <script>
+    // Also changes with the browser zoom and when the window moves to another screen;
+    // both fire `resize`.
+    const setRenderScale = () => document.documentElement.style.setProperty(
+      '--render-scale', Math.max(1, window.devicePixelRatio));
+    setRenderScale();
+    window.addEventListener('resize', setRenderScale);
+  </script>
 </head>
 
 <body>

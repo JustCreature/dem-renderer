@@ -6,6 +6,13 @@ const SETTINGS_TEXT_TOP: f32 = 10.0;
 /// Wide enough that each ~37-char row fits on one line in a monospace font; a wrapped row
 /// would push the last ones out of the box.
 const SETTINGS_TEXT_W: f32 = 440.0;
+/// The dark box behind it. The embedded monospace font of the web build runs wider than
+/// the system font.
+const SETTINGS_BOX_W: f32 = if cfg!(target_arch = "wasm32") {
+    412.0
+} else {
+    292.0
+};
 /// AO, shadows, fog, quality, LOD, smoothing; the layers of the view come on top.
 const SETTINGS_BASE_ROWS: usize = 6;
 
@@ -199,20 +206,20 @@ fn build_vertices(width: u32, height: u32, settings_rows: usize) -> [f32; 36] {
         h - 4.0, // (x1, y1)
         0.0,
         h - 4.0, // (x0, y1)
-        //For the settings box (x0=width-296, y0=4, x1=width-4, y1=settings_bottom):
+        //For the settings box (x0=width-4-SETTINGS_BOX_W, y0=4, x1=width-4, y1=settings_bottom):
         // triangle 1
-        w - 296.0,
+        w - 4.0 - SETTINGS_BOX_W,
         4.0, // (x0, y0)
         w - 4.0,
         4.0, // (x1, y0)
         w - 4.0,
         settings_bottom, // (x1, y1)
         // triangle 2
-        w - 296.0,
+        w - 4.0 - SETTINGS_BOX_W,
         4.0,
         w - 4.0,
         settings_bottom,
-        w - 296.0,
+        w - 4.0 - SETTINGS_BOX_W,
         settings_bottom,
     ]
 }
