@@ -1,5 +1,6 @@
 use crate::launcher::style::*;
-use egui::{Rect, Ui, vec2};
+use crate::launcher::widgets::*;
+use egui::{Id, Rect, Ui, vec2};
 
 pub fn show(ui: &mut Ui, progress: f32, status: &str) {
     ui.label(
@@ -36,4 +37,18 @@ pub fn show(ui: &mut Ui, progress: f32, status: &str) {
     });
 
     ui.ctx().request_repaint();
+}
+
+/// Shown instead of the progress bar when loading failed.
+/// Returns `true` when the user wants to go back to the main menu.
+pub fn show_error(ui: &mut Ui, error: &str) -> bool {
+    ui.label(
+        egui::RichText::new("This terrain could not be loaded")
+            .font(prop(18.0))
+            .color(DANGER),
+    );
+    ui.add_space(14.0);
+    text_area(ui, Id::new("load_error"), error, false);
+    ui.add_space(16.0);
+    main_button(ui, "BACK", ButtonVariant::Secondary)
 }

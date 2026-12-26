@@ -479,11 +479,10 @@ pub fn parse_bil(bil_path: &Path) -> Result<Heightmap, DemError> {
 
     // Parse i16 bytes and convert immediately to f32; map the i16 nodata sentinel to NODATA_F32.
     let mut bil_data: Vec<f32> = bil_bytes
-        .chunks_exact(2)
-        .map(|chunk| {
-            // The unwrap() is safe here because chunks_exact(2) guarantees every chunk is exactly 2 bytes — the compiler
-            // just can't prove that statically, so try_into returns a Result.
-            let arr: [u8; 2] = chunk.try_into().unwrap();
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&arr| {
             let raw = if hdr_map.little_endian {
                 i16::from_le_bytes(arr)
             } else {

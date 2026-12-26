@@ -4,6 +4,7 @@ mod grid;
 mod heightmap;
 mod lzw_lenient;
 mod overview;
+mod samples;
 
 pub use crs::get_tile_epsg;
 pub use geotiff::{
