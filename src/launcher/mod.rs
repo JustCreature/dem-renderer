@@ -150,6 +150,11 @@ impl LauncherApp {
     }
 
     fn begin_download(&mut self) {
+        // Stop a download that is still running: two workers must not write to the
+        // same files.
+        if let Some(cancel) = &self.dl_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
         let (rx, cancel) = downloader::begin_download(self.settings.tiles_dir.clone());
         self.dl_rx = Some(rx);
         self.dl_cancel = Some(cancel);
