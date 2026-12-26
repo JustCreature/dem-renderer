@@ -1506,7 +1506,12 @@ mod tests {
 
         // BGRA → RGBA and save for human inspection.
         let mut rgba_img = vec![0u8; bgra.len()];
-        for (dst, src) in rgba_img.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+        for (dst, src) in rgba_img
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(bgra.as_chunks::<4>().0.iter())
+        {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
@@ -1523,7 +1528,9 @@ mod tests {
         // greens/grays are far less diverse than a photo mosaic).
         let n_px = (width * height) as usize;
         let sky = rgba_img
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[2] > p[0] + 30 && p[2] > 120)
             .count();
         assert!(
@@ -1531,7 +1538,7 @@ mod tests {
             "frame is mostly sky — camera placement or march broken ({sky}/{n_px})"
         );
         let mut distinct = std::collections::HashSet::new();
-        for p in rgba_img.chunks_exact(4) {
+        for p in rgba_img.as_chunks::<4>().0 {
             distinct.insert((p[0] >> 3, p[1] >> 3, p[2] >> 3));
         }
         assert!(

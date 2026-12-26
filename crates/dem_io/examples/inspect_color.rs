@@ -101,12 +101,13 @@ fn main() {
                     let n = win.georef.rows * win.georef.cols;
                     let c = n / 2; // centre-ish pixel
                     let px = &win.rgba[c * 4..c * 4 + 4];
-                    let avg: [u64; 4] = win.rgba.chunks_exact(4).fold([0; 4], |mut a, p| {
-                        for i in 0..4 {
-                            a[i] += p[i] as u64;
-                        }
-                        a
-                    });
+                    let avg: [u64; 4] =
+                        win.rgba.as_chunks::<4>().0.iter().fold([0; 4], |mut a, p| {
+                            for i in 0..4 {
+                                a[i] += p[i] as u64;
+                            }
+                            a
+                        });
                     println!(
                         "  {label}: {}×{}  centre rgba=({},{},{},{})  avg rgba=({},{},{},{})",
                         win.georef.cols,

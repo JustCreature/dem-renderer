@@ -140,11 +140,15 @@ fn color_window_without_landcover_leaves_material_zero() {
     let win =
         dem_io::extract_color_window(&rgb_path, None, centre, 10.0, 0, None).expect("color window");
     assert!(
-        win.rgba.chunks_exact(4).all(|p| p[3] == MATERIAL_NONE),
+        win.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == MATERIAL_NONE),
         "no land cover → every material code stays NONE"
     );
     assert!(
-        win.rgba.chunks_exact(4).all(|p| p[0] == 150),
+        win.rgba.as_chunks::<4>().0.iter().all(|p| p[0] == 150),
         "flat ortho passes through unchanged"
     );
 }

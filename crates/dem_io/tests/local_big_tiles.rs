@@ -76,7 +76,9 @@ fn color_window_decodes_albedo_and_water_material() {
 
     let water_frac = win
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[3] == dem_io::MATERIAL_WATER)
         .count() as f64
         / n as f64;
@@ -88,7 +90,7 @@ fn color_window_decodes_albedo_and_water_material() {
     // The YCbCr→RGB path must produce chroma, not grayscale: over a lake the
     // blue channel average exceeds red by a clear margin.
     let (mut r_sum, mut b_sum) = (0u64, 0u64);
-    for p in win.rgba.chunks_exact(4) {
+    for p in win.rgba.as_chunks::<4>().0 {
         r_sum += p[0] as u64;
         b_sum += p[2] as u64;
     }
