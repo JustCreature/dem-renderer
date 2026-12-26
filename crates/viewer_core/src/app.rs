@@ -402,7 +402,11 @@ impl ViewerCore {
             return true;
         }
         self.bev_base.as_ref().is_some_and(|b| {
-            b.base.computing || b.close.computing || b.fine.as_ref().is_some_and(|f| f.computing)
+            b.base.computing
+                || b.close.computing
+                || b.fine.as_ref().is_some_and(|t| t.computing)
+                || b.color_fine.as_ref().is_some_and(|t| t.computing)
+                || b.color_close.as_ref().is_some_and(|t| t.computing)
         })
     }
 

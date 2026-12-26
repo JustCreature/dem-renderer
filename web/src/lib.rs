@@ -22,7 +22,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use wasm_bindgen::prelude::*;
 use winit::application::ApplicationHandler;
@@ -126,8 +126,8 @@ struct Boot {
 struct AppInner {
     boot: Option<Boot>,
     viewer: Option<ViewerCore>,
-    /// Set once a load is in flight; the boot redraw loop polls it for the worker result.
-    load_rx: Option<Receiver<Loaded>>,
+    /// Set while a load is in flight; the boot redraw loop polls it for the worker result.
+    load_rx: Option<Receiver<Result<Loaded, String>>>,
     initializing: bool,
 }
 
@@ -295,22 +295,35 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                // A finished load promotes us into the viewer.
-                let ready = g.load_rx.as_ref().and_then(|rx| rx.try_recv().ok());
-                if let Some(loaded) = ready {
-                    if let Some(boot) = g.boot.take() {
-                        let mut viewer = build_viewer(boot, loaded);
-                        viewer.resumed(el);
-                        g.viewer = Some(viewer);
-                        g.load_rx = None;
+                let finished = match g.load_rx.as_ref().map(|rx| rx.try_recv()) {
+                    Some(Ok(result)) => Some(result),
+                    Some(Err(TryRecvError::Disconnected)) => {
+                        Some(Err("the loader stopped unexpectedly".to_string()))
                     }
-                } else {
-                    if let Some(boot) = g.boot.as_ref() {
-                        clear_canvas(boot);
-                        // Keep polling while a load is in flight.
-                        if g.load_rx.is_some() {
-                            boot.window.request_redraw();
+                    Some(Err(TryRecvError::Empty)) | None => None,
+                };
+                // Success or not, the load is over: stop polling and accept a new file.
+                if finished.is_some() {
+                    g.load_rx = None;
+                }
+                match finished {
+                    // A finished load promotes us into the viewer.
+                    Some(Ok(loaded)) => {
+                        if let Some(boot) = g.boot.take() {
+                            let mut viewer = build_viewer(boot, loaded);
+                            viewer.resumed(el);
+                            g.viewer = Some(viewer);
+                            return;
                         }
+                    }
+                    Some(Err(e)) => report_load_error(&e),
+                    None => {}
+                }
+                if let Some(boot) = g.boot.as_ref() {
+                    clear_canvas(boot);
+                    // Keep polling while a load is in flight.
+                    if g.load_rx.is_some() {
+                        boot.window.request_redraw();
                     }
                 }
             }
@@ -324,6 +337,30 @@ impl ApplicationHandler for App {
             viewer.device_event(el, id, event);
         }
     }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // The viewer retries skipped frames from here.
+        if let Some(viewer) = self.inner.borrow_mut().viewer.as_mut() {
+            viewer.about_to_wait(el);
+        }
+    }
+}
+
+/// Show a message in the hint line at the bottom of the page.
+fn set_hint(text: &str) {
+    if let Some(hint) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("hint"))
+    {
+        hint.set_text_content(Some(text));
+    }
+}
+
+fn report_load_error(error: &str) {
+    log::error!("GeoTIFF load failed: {error}");
+    set_hint(&format!(
+        "Could not load this file: {error}. Pick another one."
+    ));
 }
 
 /// Hide the page chrome (Open button + hint) once a tile is loaded — the canvas is full-page
@@ -470,14 +507,15 @@ async fn load_file(file: web_sys::File, inner: Rc<RefCell<AppInner>>) {
     let buf = match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
         Ok(b) => b,
         Err(e) => {
-            log::error!("file read failed: {e:?}");
+            report_load_error(&format!("the browser could not read it ({e:?})"));
             return;
         }
     };
     let bytes = js_sys::Uint8Array::new(&buf).to_vec();
     log::info!("read {} bytes from {name}", bytes.len());
+    set_hint(&format!("Loading {name}…"));
 
-    let (tx, rx) = std::sync::mpsc::channel::<Loaded>();
+    let (tx, rx) = std::sync::mpsc::channel();
     {
         let mut g = inner.borrow_mut();
         g.load_rx = Some(rx);
@@ -487,19 +525,16 @@ async fn load_file(file: web_sys::File, inner: Rc<RefCell<AppInner>>) {
     }
 
     // Runs on a SharedArrayBuffer-backed Web Worker via the global rayon pool.
-    rayon::spawn(move || match load_from_bytes(bytes) {
-        Ok(loaded) => {
-            let _ = tx.send(loaded);
-        }
-        Err(e) => log::error!("GeoTIFF load failed: {e}"),
+    rayon::spawn(move || {
+        let _ = tx.send(load_from_bytes(bytes));
     });
 }
 
 fn load_from_bytes(bytes: Vec<u8>) -> Result<Loaded, String> {
-    let mut hm = dem_io::parse_geotiff_auto_reader(Cursor::new(bytes)).map_err(|e| format!("{e:?}"))?;
+    let mut hm = dem_io::parse_geotiff_auto_reader(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     if hm.cols > MAX_TILE_DIM || hm.rows > MAX_TILE_DIM {
         let (oc, or) = (hm.cols, hm.rows);
-        hm = center_crop(hm, MAX_TILE_DIM);
+        hm = center_crop(&hm, MAX_TILE_DIM);
         log::info!("tile {oc}x{or} center-cropped to {}x{}", hm.cols, hm.rows);
     }
     dem_io::clamp_nodata_to_sea(&mut hm);
@@ -538,7 +573,8 @@ fn load_from_bytes(bytes: Vec<u8>) -> Result<Loaded, String> {
 fn tile_centre_wgs84(hm: &Heightmap) -> (f64, f64) {
     if dem_io::crs::is_geographic(&hm.crs_proj4) {
         let lon = hm.crs_origin_x + hm.cols as f64 * 0.5 * hm.dx_deg;
-        let lat = hm.crs_origin_y + hm.rows as f64 * 0.5 * hm.dy_deg; // dy_deg is negative
+        // Rows run from north to south; dy_deg is stored as a positive step.
+        let lat = hm.crs_origin_y - hm.rows as f64 * 0.5 * hm.dy_deg.abs();
         (lat, lon)
     } else {
         let e = hm.crs_origin_x + hm.cols as f64 * 0.5 * hm.dx_meters;
@@ -557,43 +593,9 @@ fn centre_elev(hm: &Heightmap) -> f32 {
         .unwrap_or(1000.0)
 }
 
-/// Center-crop a heightmap to at most `max`×`max` cells, shifting the CRS origin so the
-/// georeference stays correct for the cropped window.
-fn center_crop(hm: Heightmap, max: usize) -> Heightmap {
+/// Center-crop a heightmap to at most `max`×`max` cells.
+fn center_crop(hm: &Heightmap, max: usize) -> Heightmap {
     let cols = hm.cols.min(max);
     let rows = hm.rows.min(max);
-    let c0 = (hm.cols - cols) / 2;
-    let r0 = (hm.rows - rows) / 2;
-    let mut data = Vec::with_capacity(cols * rows);
-    for r in 0..rows {
-        let s = (r0 + r) * hm.cols + c0;
-        data.extend_from_slice(&hm.data[s..s + cols]);
-    }
-    // Shift the origin to the new top-left corner so latlon_to_tile_metres stays correct.
-    let (origin_lon, origin_lat, crs_origin_x, crs_origin_y) =
-        if dem_io::crs::is_geographic(&hm.crs_proj4) {
-            (
-                hm.origin_lon + c0 as f64 * hm.dx_deg,
-                hm.origin_lat + r0 as f64 * hm.dy_deg,
-                hm.crs_origin_x + c0 as f64 * hm.dx_deg,
-                hm.crs_origin_y + r0 as f64 * hm.dy_deg,
-            )
-        } else {
-            (
-                hm.origin_lon,
-                hm.origin_lat,
-                hm.crs_origin_x + c0 as f64 * hm.dx_meters,
-                hm.crs_origin_y - r0 as f64 * hm.dy_meters,
-            )
-        };
-    Heightmap {
-        data,
-        rows,
-        cols,
-        origin_lon,
-        origin_lat,
-        crs_origin_x,
-        crs_origin_y,
-        ..hm
-    }
+    dem_io::crop(hm, (hm.rows - rows) / 2, (hm.cols - cols) / 2, rows, cols)
 }
