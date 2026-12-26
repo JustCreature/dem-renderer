@@ -5,7 +5,7 @@ use crate::consts::M_PER_DEG;
 
 /// Convert WGS84 lat/lon to tile-local metres (cam_pos.x, cam_pos.y).
 /// Returns None if the position falls outside the tile bounds.
-pub(super) fn latlon_to_tile_metres(lat: f64, lon: f64, hm: &Heightmap) -> Option<(f32, f32)> {
+pub fn latlon_to_tile_metres(lat: f64, lon: f64, hm: &Heightmap) -> Option<(f32, f32)> {
     let (x, y, max_x, max_y) = if crs::is_geographic(&hm.crs_proj4) {
         // dx_meters is unreliable for geographic tiles (may be deg/px or m/px depending
         // on which loader was used). Derive m/px consistently from dx_deg.
@@ -35,7 +35,7 @@ pub(super) fn latlon_to_tile_metres(lat: f64, lon: f64, hm: &Heightmap) -> Optio
 
 /// Geographic solar position (Spencer 1971 declination approximation).
 /// Returns (azimuth_rad, elevation_rad) where azimuth is measured clockwise from North.
-pub(super) fn sun_position(lat_rad: f32, day: i32, hour: f32) -> (f32, f32) {
+pub fn sun_position(lat_rad: f32, day: i32, hour: f32) -> (f32, f32) {
     use std::f32::consts::TAU;
     // Solar declination
     let decl =

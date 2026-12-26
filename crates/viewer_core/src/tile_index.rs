@@ -1,9 +1,12 @@
 use std::path::PathBuf;
 
 pub struct TileEntry {
+    /// Opaque key identifying the tile to the [`crate::platform::TileSource`].
+    /// Native impl treats it as a filesystem path; a wasm impl may treat it as
+    /// a lookup key into in-memory bytes.
     pub path: PathBuf,
-    /// IFD level to use when calling extract_window (0 = finest).
-    /// Set to 0 by build_tile_index; callers may override for coarser tiers.
+    /// IFD level to use when reading a window (0 = finest).
+    /// Set to 0 by `build_tile_index`; callers may override for coarser tiers.
     pub ifd: usize,
     pub crs_proj4: String,
     pub lat_min: f64,
@@ -13,33 +16,6 @@ pub struct TileEntry {
 }
 
 pub type TileIndex = Vec<TileEntry>;
-
-/// Build a TileIndex from an explicit list of paths.  Missing files or files that
-/// fail CRS / bounds extraction are silently skipped (graceful degradation).
-pub fn build_tile_index(paths: &[PathBuf]) -> TileIndex {
-    let mut index = Vec::new();
-    for path in paths {
-        if !path.exists() {
-            continue;
-        }
-        let Ok(proj4) = dem_io::crs::tile_proj4(path) else {
-            continue;
-        };
-        let Ok((lat_min, lat_max, lon_min, lon_max)) = dem_io::tile_bounds_wgs84(path) else {
-            continue;
-        };
-        index.push(TileEntry {
-            path: path.clone(),
-            ifd: 0,
-            crs_proj4: proj4,
-            lat_min,
-            lat_max,
-            lon_min,
-            lon_max,
-        });
-    }
-    index
-}
 
 /// Return indices of TileIndex entries whose WGS84 bounds overlap a box of
 /// `radius_m` metres around `(lat, lon)`.
@@ -63,8 +39,8 @@ pub fn tiles_overlapping_wgs84(index: &TileIndex, lat: f64, lon: f64, radius_m: 
 mod tests {
     use super::*;
 
-    // `build_tile_index` reads real GeoTIFFs (CRS + bounds extraction) and is
-    // exercised via dem_io's own suite / the demo flow — not unit-tested here.
+    // `build_tile_index` reads real GeoTIFFs (CRS + bounds extraction) and lives
+    // in `platform_native` (it is I/O) — not unit-tested here.
     // These tests cover the pure geometry of `tiles_overlapping_wgs84`.
 
     fn entry(lat_min: f64, lat_max: f64, lon_min: f64, lon_max: f64) -> TileEntry {
