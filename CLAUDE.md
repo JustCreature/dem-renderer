@@ -22,7 +22,7 @@ The original development used Austrian BEV data (5 m and 1 m) and Copernicus GLO
 
 ### Two-Phase Application
 
-`src/main.rs` owns a single `App { phase: Phase, vsync_override: bool }` where `Phase::Launcher(LauncherApp) | Phase::Viewer(Viewer)`. The launcher and viewer share **one window, one GPU device, one wgpu surface** for the whole process lifetime — switching phases never calls `el.exit()` and never drops the surface, so there is no visible flash during the transition. The launcher produces a `LauncherOutcome::Start { window, settings, prepared, surface }` which the main App passes into `Viewer::from_launcher(...)`.
+`src/main.rs` owns a single `App { phase: Phase, vsync_override: bool }` where `Phase::Launcher(LauncherApp) | Phase::Viewer(ViewerCore)`. The launcher and viewer share **one window, one GPU device, one wgpu surface** for the whole process lifetime — switching phases never calls `el.exit()` and never drops the surface, so there is no visible flash during the transition. The launcher produces a `LauncherOutcome::Start { window, settings, prepared, surface }` which the main App passes into `viewer::from_launcher(...)`.
 
 ### Launcher (egui-based UI)
 
@@ -45,17 +45,24 @@ Settings persist to `dirs::config_dir() / dem_renderer / config.toml` (macOS: `~
 
 ### Viewer
 
+The viewer is the platform-agnostic `viewer_core` crate; the desktop app and the web build are two shells around it. Everything platform-bound goes through its two traits: `TileSource` (how a window of a tile is read) and `Spawner` (how work leaves the main thread). Do not call `std::thread`, `std::time::Instant` (use `web_time`) or file readers from `viewer_core` outside `platform_native.rs`.
+
 | File | Purpose |
 |---|---|
-| `src/viewer/mod.rs` | `Viewer` (ApplicationHandler), WASD+mouse, sun animation, tile streaming dispatch, key bindings |
-| `src/viewer/scene_init.rs` | `prepare_scene_with_ctx` (single-tile / projected-CRS streaming), `prepare_demo_scene_with_ctx` (N×M Copernicus base, camera-centered crop to `GPU_SAFE_PX`), `compute_ao_cropped` |
-| `src/viewer/tiers.rs` | `StreamingTier<T: TierCentre>` (drift-detected reload; payload-generic), `BevBaseState` (base/close/fine + color_fine/color_close ortho workers), `TierRadii` + `tier_radii(VramClass)`, `OrthoRadii` + `ortho_radii(VramClass)`, `cross_crs_world_origin_and_extent`, `select_ifd`, `select_overview_level`, `cap_to_gpu_limit` |
-| `src/viewer/tile_index.rs` | `TileEntry` + `TileIndex` — discover WGS84 bounds of multiple tiles per tier; `tiles_overlapping_wgs84` |
-| `src/viewer/geo.rs` | `latlon_to_tile_metres` (handles both geographic and projected CRSes), `sun_position` |
-| `src/viewer/hud_renderer.rs` | glyphon HUD overlay, sun indicator, settings panel |
-| `src/viewer/shader_hud_bg.wgsl` | HUD background shader |
-| `src/viewer/shader_sun_hud.wgsl` | SDF season/time circles for the sun HUD |
-| `src/consts.rs` | `WINDOW_W/H`, `DEFAULT_CAM_LAT/LON/ELEV`, `DEFAULT_TILE_5M_PATH`, `M_PER_DEG`, `GPU_SAFE_PX = 8192` |
+| `src/viewer/mod.rs` | Desktop shell: `from_launcher` builds the tile index per tier (demo view or single projected file) and starts `ViewerCore` with the native adapters |
+| `src/viewer/scene_init.rs` | `prepare_scene_with_ctx` (single-tile / projected-CRS streaming), `prepare_demo_scene_with_ctx` (N×M Copernicus base, camera-centered crop to `GPU_SAFE_PX`); run on the launcher's loading thread |
+| `crates/viewer_core/src/app.rs` | `ViewerCore` (ApplicationHandler): input, sun animation, tile streaming dispatch, render/present loop, OOM degradation, key bindings; `PreparedScene`, `ViewerSettings`, `TierSetup` |
+| `crates/viewer_core/src/camera.rs` | `FlyCamera` — WASD + mouse look |
+| `crates/viewer_core/src/platform.rs` / `platform_native.rs` | `TileSource` + `Spawner` traits / their filesystem and `std::thread` implementations, `build_tile_index` |
+| `crates/viewer_core/src/scene_build.rs` | `compute_ao_cropped`, `INIT_SIM_DAY` / `INIT_SIM_HOUR` |
+| `crates/viewer_core/src/tiers.rs` | `StreamingTier<T: TierCentre>` (drift-detected reload; payload-generic), `BevBaseState` (base/close/fine + color_fine/color_close ortho workers), `TierRadii` + `tier_radii(VramClass)`, `OrthoRadii` + `ortho_radii(VramClass)`, `cross_crs_world_origin_and_extent`, `select_ifd`, `select_overview_level`, `cap_to_gpu_limit` |
+| `crates/viewer_core/src/tile_index.rs` | `TileEntry` + `TileIndex` (WGS84 bounds of the tiles of one tier); `tiles_overlapping_wgs84` |
+| `crates/viewer_core/src/geo.rs` | `latlon_to_tile_metres` (handles both geographic and projected CRSes), `sun_position` |
+| `crates/viewer_core/src/hud/mod.rs` | glyphon HUD overlay, sun indicator, settings panel |
+| `crates/viewer_core/src/hud/shader_hud_bg.wgsl` | HUD background shader |
+| `crates/viewer_core/src/hud/shader_sun_hud.wgsl` | SDF season/time circles for the sun HUD |
+| `crates/viewer_core/src/consts.rs` | `M_PER_DEG`, `GPU_SAFE_PX = 8192` |
+| `src/consts.rs` | `WINDOW_W/H`, `DEFAULT_CAM_LAT/LON/ELEV`, `DEFAULT_TILE_5M_PATH` |
 
 ### Workspace Structure
 
@@ -79,8 +86,9 @@ dem_renderer/
 │   ├── system_info.rs
 │   ├── utils.rs
 │   ├── launcher/                           # See "Launcher" table above
-│   └── viewer/                             # See "Viewer" table above
+│   └── viewer/                             # desktop shell around viewer_core
 ├── crates/
+│   ├── viewer_core/src/                    # See "Viewer" table above
 │   ├── dem_io/src/
 │   │   ├── lib.rs
 │   │   ├── heightmap.rs                    # Heightmap (f32 data), parse_bil, fill_nodata, fill_nodata_from_base, composite_surface_over (DSM-over-DTM)
@@ -139,11 +147,13 @@ terrain ─ rayon
     ↑
 render_gpu ─ wgpu · half · bytemuck
     ↑
+viewer_core ─ winit · wgpu · glyphon · bytemuck · half · rayon · web-time
+    ↑
   main.rs / src/launcher / src/viewer
-        ─ winit · wgpu · egui (+ egui-wgpu + egui-winit) · glyphon · rfd · ureq · dirs · serde · toml · sysinfo · rayon · image · bytemuck
+        ─ winit · wgpu · egui (+ egui-wgpu + egui-winit) · rfd · ureq · dirs · serde · toml · sysinfo · image
 ```
 
-Types are defined in the crate that produces them: `Heightmap` in `dem_io`, `NormalMap`/`ShadowMask` in `terrain`, `GpuScene`/`GpuContext`/`CameraUniforms` in `render_gpu`.
+Types are defined in the crate that produces them: `Heightmap` in `dem_io`, `NormalMap`/`ShadowMask` in `terrain`, `GpuScene`/`GpuContext`/`CameraUniforms` in `render_gpu`, `ViewerCore`/`TierSetup`/`StreamingTier` in `viewer_core`.
 
 ### Crate Responsibilities
 
@@ -162,7 +172,7 @@ For projected single-file mode and demo mode, the viewer spawns three background
 | **close** (≈5 m) | 20 / 14 / 8 km | 3 / 2 / 1.5 km | R32Float texture; Rg16Snorm normal texture; f32 shadow buffer |
 | **fine** (≈1 m) | 3.5 / 2.5 / 1 km | 1 / 0.8 / 0.3 km | R32Float texture; Rg16Snorm normal texture; f32 shadow buffer |
 
-`StreamingTier::needs_reload` fires when the camera drifts past the threshold; the worker re-reads via `extract_window`, recomputes normals/shadows on the worker thread, pre-packs all GPU bytes, and sends a `TierData` bundle. The main thread does only `write_texture` / `write_buffer`. Detail tiers are suppressed while the camera moves > 2 500 m/s (400 ms debounce) — a 20 km close window is pointless when the camera leaves it before the load finishes. The base tier also recalibrates its drift threshold to half the actual loaded window after each reload (so GPU-capped windows on 1 m sources stay reload-stable). The runtime OOM handler can zero `fine_radius_m` (and then `close_radius_m`) in place if a reload spike trips wgpu's allocator anyway — the bev_base.fine `Option` becomes `None`, the close worker is gated behind `close_tier_disabled`, and the HUD shows a red warning banner.
+`StreamingTier::needs_reload` fires when the camera drifts past the threshold; the worker re-reads via `TileSource::read_window`, recomputes normals/shadows on the worker thread, pre-packs all GPU bytes, and sends a `TierData` bundle — or `None` when no tile covers the spot or reading failed, so that the tier never stays marked as busy. The main thread does only `write_texture` / `write_buffer`. Detail tiers are suppressed while the camera moves > 2 500 m/s (400 ms debounce) — a 20 km close window is pointless when the camera leaves it before the load finishes. The base tier also recalibrates its drift threshold to half the actual loaded window after each reload (so GPU-capped windows on 1 m sources stay reload-stable). The runtime OOM handler can zero `fine_radius_m` (and then `close_radius_m`) in place if a reload spike trips wgpu's allocator anyway — the bev_base.fine `Option` becomes `None`, the close worker is gated behind `close_tier_disabled`, and the HUD shows a red warning banner.
 
 ### Bind Group Layout (Single Canonical BG, 20 Entries)
 
@@ -410,9 +420,9 @@ Use `#[inline(never)]` during profiling so functions appear as distinct symbols.
 
 ## Testing
 
-- The workspace crates (`dem_io`, `terrain`, `render_gpu`) carry inline `#[cfg(test)]` unit tests plus `tests/` integration suites (`render_gpu`'s GPU suites build a real wgpu device).
+- The workspace crates (`dem_io`, `terrain`, `render_gpu`, `viewer_core`) carry inline `#[cfg(test)]` unit tests plus `tests/` integration suites (`render_gpu`'s GPU suites build a real wgpu device).
 - **The top-level `dem_renderer` package is a binary-only crate** — `[[bin]]` + build script, no `lib` target (verify with `cargo metadata`: `dem_renderer [['bin'], ['custom-build']]`). Rust `tests/` integration tests link against a package's *library* target, so an integration test here **cannot reach** `launcher::*` / `viewer::*` at all; those functions are also `pub(super)`/private, doubly unreachable from an external crate. **Tests for app code (launcher/viewer) must therefore be inline `#[cfg(test)] mod tests { use super::*; … }`** in the module itself (child modules can see the parent's private items). Run them with `cargo test --bin dem_renderer`.
-- Test the pure logic, skip the glue: covered targets are `viewer::geo::{sun_position, latlon_to_tile_metres}`, `viewer::tiers::{tier_radii, select_ifd, cap_to_gpu_limit, StreamingTier}`, `viewer::tile_index::tiles_overlapping_wgs84`, and `launcher::config` (serde round-trip / defaults). `main.rs` and the egui screens are device/winit glue with no behavioural signal — don't test them; verify the UI with `/run` + screenshots instead.
+- Test the pure logic, skip the glue: covered targets are `viewer_core`'s `geo`, `tiers`, `tile_index` and `camera` (`cargo test -p viewer_core`), plus `launcher::config` (serde round-trip / defaults) and `launcher::downloader` (against a local HTTP server) in the binary. `main.rs` and the egui screens are device/winit glue with no behavioural signal — don't test them; verify the UI with `/run` + screenshots instead.
 - `Heightmap` / `TileEntry` / `ShadowMask` / `TierData` have all-public fields and no `Default`/constructor — build struct literals in fixtures rather than adding test-only constructors to production types.
 - Only extract a `src/lib.rs` if black-box public-API tests are genuinely wanted; those overlap with `render_gpu`'s existing GPU suite, so it's rarely worth the refactor.
 
