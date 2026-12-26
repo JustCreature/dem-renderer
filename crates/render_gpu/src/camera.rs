@@ -120,8 +120,14 @@ mod tests {
         assert_eq!(std::mem::offset_of!(CameraUniforms, right), 32);
         assert_eq!(std::mem::offset_of!(CameraUniforms, up), 48);
         assert_eq!(std::mem::offset_of!(CameraUniforms, sun_dir), 64);
-        assert_eq!(std::mem::offset_of!(CameraUniforms, ortho_fine_origin_x), 224);
-        assert_eq!(std::mem::offset_of!(CameraUniforms, ortho_close_origin_x), 248);
+        assert_eq!(
+            std::mem::offset_of!(CameraUniforms, ortho_fine_origin_x),
+            224
+        );
+        assert_eq!(
+            std::mem::offset_of!(CameraUniforms, ortho_close_origin_x),
+            248
+        );
         assert_eq!(std::mem::offset_of!(CameraUniforms, ortho_mode), 272);
     }
 

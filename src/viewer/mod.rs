@@ -624,7 +624,9 @@ impl ApplicationHandler for Viewer {
                         if detail_allowed && !cf.computing {
                             let (lat, lon) = cam_wgs84(self.cam_pos, &self.hm);
                             if cf.needs_reload(lat, lon) && cf.try_trigger(lat, lon) {
-                                println!("ortho fine reload triggered at lat={lat:.4} lon={lon:.4}");
+                                println!(
+                                    "ortho fine reload triggered at lat={lat:.4} lon={lon:.4}"
+                                );
                             }
                         }
                     }
@@ -1076,9 +1078,7 @@ impl Viewer {
         if let Some(ref mut bev_base) = self.bev_base
             && (bev_base.color_fine.is_some() || bev_base.color_close.is_some())
         {
-            eprintln!(
-                "[OOM #{count}] disabling ortho albedo windows — freeing both RGBA textures"
-            );
+            eprintln!("[OOM #{count}] disabling ortho albedo windows — freeing both RGBA textures");
             scene.set_ortho_fine_inactive();
             scene.set_ortho_close_inactive();
             bev_base.color_fine = None;

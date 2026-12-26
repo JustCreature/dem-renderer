@@ -348,10 +348,9 @@ mod tests {
     fn old_config_without_surface_or_color_fields_gets_defaults() {
         // A config.toml written before the DSM/ortho fields existed must still
         // parse, with the new fields falling back to their serde defaults.
-        let s: LauncherSettings = toml::from_str(
-            "[demo_view]\ncamera_lat = 47.0\nfine_tile_paths = [\"a.tif\"]\n",
-        )
-        .expect("pre-DSM config parses");
+        let s: LauncherSettings =
+            toml::from_str("[demo_view]\ncamera_lat = 47.0\nfine_tile_paths = [\"a.tif\"]\n")
+                .expect("pre-DSM config parses");
         assert_eq!(s.demo_view.camera_lat, 47.0);
         assert_eq!(s.demo_view.fine_tile_paths, vec![PathBuf::from("a.tif")]);
         assert_eq!(s.demo_view.surface_tile_paths, default_surface_paths());

@@ -105,8 +105,7 @@ pub fn gen_rgba_mip_bytes(base_rgba: &[u8], cols: usize, rows: usize) -> Vec<(u3
                     };
                     let (p00, p01, p10, p11) = (px(r0, c0), px(r0, c1), px(r1, c0), px(r1, c1));
                     for ch in 0..3 {
-                        let sum =
-                            p00[ch] as u16 + p01[ch] as u16 + p10[ch] as u16 + p11[ch] as u16;
+                        let sum = p00[ch] as u16 + p01[ch] as u16 + p10[ch] as u16 + p11[ch] as u16;
                         out.push((sum / 4) as u8);
                     }
                     out.push(p00[3]); // material code: nearest, never averaged

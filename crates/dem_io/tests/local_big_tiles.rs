@@ -25,7 +25,11 @@ fn rgb_ortho_overview_levels_skip_mask_ifds() {
 
     // gdalinfo: full res + 12 overviews = 13 image IFDs; the per-dataset mask
     // IFDs interleaved in the chain must not appear.
-    assert_eq!(levels.len(), 13, "13 image levels, masks skipped: {levels:?}");
+    assert_eq!(
+        levels.len(),
+        13,
+        "13 image levels, masks skipped: {levels:?}"
+    );
     assert_eq!(levels[0], (0, 0.2), "IFD 0 is the 0.2 m/px full resolution");
     for pair in levels.windows(2) {
         let ratio = pair[1].1 / pair[0].1;

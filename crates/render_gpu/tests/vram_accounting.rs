@@ -121,12 +121,16 @@ fn ortho_inactive_frees_tracked_textures() {
     let (w, h) = (128usize, 128usize);
     let rgba: Vec<u8> = vec![200; w * h * 4];
     let mips = render_gpu::gen_rgba_mip_bytes(&rgba, w, h);
-    scene.upload_ortho_fine(0.0, 0.0, 0.0, 128.0, 128.0, w as u32, h as u32, &rgba, &mips);
+    scene.upload_ortho_fine(
+        0.0, 0.0, 0.0, 128.0, 128.0, w as u32, h as u32, &rgba, &mips,
+    );
     let foot = tex_bytes() - baseline;
     assert!(foot > 0, "ortho upload should grow tracked textures");
 
     // Same-size re-upload: grow-only logic, no allocation.
-    scene.upload_ortho_fine(1.0, 1.0, 0.0, 128.0, 128.0, w as u32, h as u32, &rgba, &mips);
+    scene.upload_ortho_fine(
+        1.0, 1.0, 0.0, 128.0, 128.0, w as u32, h as u32, &rgba, &mips,
+    );
     assert_eq!(
         tex_bytes() - baseline,
         foot,

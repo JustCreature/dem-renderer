@@ -294,7 +294,10 @@ fn ifd_overview_levels_enumerates_a_multi_ifd_pyramid() {
         .expect("sub-5m source needs a cache");
 
     let levels = dem_io::ifd_overview_levels(&cache).expect("walk IFDs");
-    assert!(levels.len() >= 2, "multi-IFD pyramid expected, got {levels:?}");
+    assert!(
+        levels.len() >= 2,
+        "multi-IFD pyramid expected, got {levels:?}"
+    );
     assert_eq!(levels[0].0, 0, "first level is IFD 0");
     for (i, &(ifd, scale)) in levels.iter().enumerate() {
         assert_eq!(ifd, i, "no mask IFDs → contiguous indices");

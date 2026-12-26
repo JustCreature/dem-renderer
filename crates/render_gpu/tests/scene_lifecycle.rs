@@ -133,7 +133,9 @@ fn ortho_upload_then_inactive_survives_validation() {
     let (gw, gh) = (130usize, 90usize);
     let rgba_g: Vec<u8> = vec![128; gw * gh * 4];
     let mips_g = render_gpu::gen_rgba_mip_bytes(&rgba_g, gw, gh);
-    scene.upload_ortho_fine(0.0, 0.0, 0.0, 130.0, 90.0, gw as u32, gh as u32, &rgba_g, &mips_g);
+    scene.upload_ortho_fine(
+        0.0, 0.0, 0.0, 130.0, 90.0, gw as u32, gh as u32, &rgba_g, &mips_g,
+    );
     dispatch_once(&scene, &ctx);
 
     scene.set_ortho_fine_inactive();

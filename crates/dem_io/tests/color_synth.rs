@@ -113,7 +113,11 @@ fn color_window_passes_through_rgb_and_packs_material_codes() {
     let right = ((wr / 2) * wc + (3 * wc) / 4) * 4;
     assert_eq!(win.rgba[left], 200, "left half red channel passes through");
     assert_eq!(win.rgba[left + 2], 0, "left half has no blue");
-    assert_eq!(win.rgba[left + 3], MATERIAL_WATER, "left half water material");
+    assert_eq!(
+        win.rgba[left + 3],
+        MATERIAL_WATER,
+        "left half water material"
+    );
     assert_eq!(win.rgba[right + 2], 200, "right half blue channel");
     assert_eq!(win.rgba[right], 0, "right half has no red");
     assert_eq!(
@@ -153,7 +157,13 @@ fn landcover_histogram_counts_class_values() {
     // Three horizontal bands of classes 5 / 1 / 6.
     let mut g = vec![0u8; (cols * rows) as usize];
     for r in 0..rows {
-        let v = if r < 13 { 5 } else if r < 26 { 1 } else { 6 };
+        let v = if r < 13 {
+            5
+        } else if r < 26 {
+            1
+        } else {
+            6
+        };
         for c in 0..cols {
             g[(r * cols + c) as usize] = v;
         }
@@ -164,7 +174,10 @@ fn landcover_histogram_counts_class_values() {
     // Full-tile window (radius covers the whole grid).
     let centre = (origin.0 + 20.0, origin.1 - 20.0);
     let hist = dem_io::landcover_histogram(&lc_path, centre, 100.0, 0).expect("histogram");
-    assert!(hist[5] > 0 && hist[1] > 0 && hist[6] > 0, "all three classes present");
+    assert!(
+        hist[5] > 0 && hist[1] > 0 && hist[6] > 0,
+        "all three classes present"
+    );
     assert_eq!(
         hist.iter().sum::<u64>(),
         (cols * rows) as u64,

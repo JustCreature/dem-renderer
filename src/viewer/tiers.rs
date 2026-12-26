@@ -409,16 +409,15 @@ fn spawn_color_worker(
         // Overview walking opens the file and touches every IFD header; cache
         // per path so steady-state reloads skip it.
         let mut levels_cache: HashMap<PathBuf, Vec<(usize, f64)>> = HashMap::new();
-        let levels_for = |cache: &mut HashMap<PathBuf, Vec<(usize, f64)>>,
-                              path: &Path|
-         -> Vec<(usize, f64)> {
-            if let Some(v) = cache.get(path) {
-                return v.clone();
-            }
-            let v = dem_io::ifd_overview_levels(path).unwrap_or_else(|_| vec![(0, 1.0)]);
-            cache.insert(path.to_path_buf(), v.clone());
-            v
-        };
+        let levels_for =
+            |cache: &mut HashMap<PathBuf, Vec<(usize, f64)>>, path: &Path| -> Vec<(usize, f64)> {
+                if let Some(v) = cache.get(path) {
+                    return v.clone();
+                }
+                let v = dem_io::ifd_overview_levels(path).unwrap_or_else(|_| vec![(0, 1.0)]);
+                cache.insert(path.to_path_buf(), v.clone());
+                v
+            };
 
         serve_requests(&worker_rx, &worker_tx, |lat, lon| {
             let overlapping = tiles_overlapping_wgs84(&ortho_index, lat, lon, radius_m);
@@ -742,12 +741,10 @@ impl BevBaseState {
                     // so the canopy gets geometry and self-shadowing for free.
                     for &si in &tiles_overlapping_wgs84(&surface_idx, lat, lon, fine_radius_m) {
                         let e = &surface_idx[si];
-                        let Ok((set, snt)) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4)
-                        else {
+                        let Ok((set, snt)) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4) else {
                             continue;
                         };
-                        if let Ok(dsm) = extract_window(&e.path, (set, snt), fine_radius_m, e.ifd)
-                        {
+                        if let Ok(dsm) = extract_window(&e.path, (set, snt), fine_radius_m, e.ifd) {
                             dem_io::composite_surface_over(&mut raw1m, &dsm, 6);
                         }
                     }
@@ -1026,9 +1023,15 @@ mod tests {
             (6, 6.4),
         ];
         // Fine ortho (≥0.75 m, 2 km radius): 0.8 m level → IFD 3, not index 2.
-        assert_eq!(select_overview_level(&levels, 0.75, 2_000.0, 8192), (3, 0.8));
+        assert_eq!(
+            select_overview_level(&levels, 0.75, 2_000.0, 8192),
+            (3, 0.8)
+        );
         // Close ortho (≥6 m, 14 km radius): 6.4 m level → IFD 6.
-        assert_eq!(select_overview_level(&levels, 6.0, 14_000.0, 8192), (6, 6.4));
+        assert_eq!(
+            select_overview_level(&levels, 6.0, 14_000.0, 8192),
+            (6, 6.4)
+        );
         // Nothing fits → coarsest level.
         assert_eq!(
             select_overview_level(&levels, 0.2, 1.0e9, 8192),

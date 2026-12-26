@@ -495,15 +495,17 @@ pub fn composite_surface_over(canvas: &mut Heightmap, overlay: &Heightmap, feath
                 continue;
             }
             let at_edge = r == 0 || c == 0 || r == overlay.rows - 1 || c == overlay.cols - 1;
-            let near_invalid = [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)].iter().any(|&(dr, dc)| {
-                let nr = r as i32 + dr;
-                let nc = c as i32 + dc;
-                nr >= 0
-                    && nr < overlay.rows as i32
-                    && nc >= 0
-                    && nc < overlay.cols as i32
-                    && !valid[nr as usize * overlay.cols + nc as usize]
-            });
+            let near_invalid = [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)]
+                .iter()
+                .any(|&(dr, dc)| {
+                    let nr = r as i32 + dr;
+                    let nc = c as i32 + dc;
+                    nr >= 0
+                        && nr < overlay.rows as i32
+                        && nc >= 0
+                        && nc < overlay.cols as i32
+                        && !valid[nr as usize * overlay.cols + nc as usize]
+                });
             if at_edge || near_invalid {
                 dist[i] = 1;
                 queue.push_back(i);
@@ -884,7 +886,11 @@ mod tests {
         let mut canvas = mk_proj(6, 6, 0.0, 6.0, vec![100.0; 36]);
         let overlay = mk_proj(3, 3, 2.0, 5.0, vec![200.0; 9]);
         composite_surface_over(&mut canvas, &overlay, 0);
-        assert_eq!(canvas.data[2 * 6 + 3], 200.0, "overlay centre lands at (r2,c3)");
+        assert_eq!(
+            canvas.data[2 * 6 + 3],
+            200.0,
+            "overlay centre lands at (r2,c3)"
+        );
         assert_eq!(canvas.data[0], 100.0, "outside overlay untouched");
         assert_eq!(canvas.data[5 * 6 + 5], 100.0);
     }
@@ -900,7 +906,10 @@ mod tests {
         let overlay = mk_proj(3, 3, 0.0, 3.0, over);
         composite_surface_over(&mut canvas, &overlay, 1);
         assert_eq!(canvas.data[4], 100.0, "hole keeps the DTM value");
-        assert_eq!(canvas.data[0], 150.0, "valid cells at dist=feather get full weight");
+        assert_eq!(
+            canvas.data[0], 150.0,
+            "valid cells at dist=feather get full weight"
+        );
     }
 
     #[test]
@@ -919,12 +928,18 @@ mod tests {
         let mut overlay = mk_proj(3, 3, 0.0, 3.0, vec![150.0; 9]);
         overlay.crs_proj4 = "+proj=utm +zone=33".to_string();
         composite_surface_over(&mut canvas, &overlay, 1);
-        assert!(canvas.data.iter().all(|&v| v == 100.0), "CRS mismatch → no-op");
+        assert!(
+            canvas.data.iter().all(|&v| v == 100.0),
+            "CRS mismatch → no-op"
+        );
 
         let mut overlay2 = mk_proj(3, 3, 0.0, 3.0, vec![150.0; 9]);
         overlay2.dx_meters = 2.0;
         composite_surface_over(&mut canvas, &overlay2, 1);
-        assert!(canvas.data.iter().all(|&v| v == 100.0), "scale mismatch → no-op");
+        assert!(
+            canvas.data.iter().all(|&v| v == 100.0),
+            "scale mismatch → no-op"
+        );
     }
 
     #[test]
