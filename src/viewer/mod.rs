@@ -28,6 +28,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::WindowEvent,
+    event_loop::ControlFlow,
     keyboard::KeyCode,
     window::{Window, WindowAttributes},
 };
@@ -116,6 +117,8 @@ pub(crate) struct Viewer {
     /// banner silent). Drives the red "OOM prevented" warning in the HUD.
     fine_disabled_by_oom: bool,
     align_mode_viz: bool, // V key: show all 3 tiers as separate colored surfaces
+    /// When to try again after a frame that could not be shown (`None` = last one was).
+    redraw_retry_at: Option<std::time::Instant>,
 }
 
 impl ApplicationHandler for Viewer {
@@ -582,13 +585,16 @@ impl ApplicationHandler for Viewer {
 
                 let surface: &wgpu::Surface =
                     self.surface.as_ref().expect("no surface for window event");
-                let scene: &GpuScene = self.scene.as_ref().expect("no scene for window event");
-                let ctx: &GpuContext = scene.get_gpu_ctx();
                 let surface_texture = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t) => t,
                     wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-                    _ => return, // Timeout or occluded — skip this frame
+                    skipped => {
+                        self.recover_from_skipped_frame(&skipped);
+                        return;
+                    }
                 };
+                let scene: &GpuScene = self.scene.as_ref().expect("no scene for window event");
+                let ctx: &GpuContext = scene.get_gpu_ctx();
 
                 let mut encoder =
                     ctx.device
@@ -874,6 +880,21 @@ impl ApplicationHandler for Viewer {
             self.pitch = self.pitch.clamp(-1.57, 1.57);
         }
     }
+
+    fn about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        let Some(retry_at) = self.redraw_retry_at else {
+            return;
+        };
+        if std::time::Instant::now() < retry_at {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(retry_at));
+            return;
+        }
+        self.redraw_retry_at = None;
+        event_loop.set_control_flow(ControlFlow::Wait);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
 }
 
 /// Convert tile-local camera position (metres from top-left) to WGS84 (lat, lon).
@@ -897,6 +918,43 @@ fn cam_wgs84(cam_pos: [f32; 3], hm: &Heightmap) -> (f64, f64) {
 }
 
 impl Viewer {
+    /// Repair the surface if needed and schedule another attempt. Each frame requests the
+    /// next one at its end, so a frame that bails out early has to do it here — otherwise
+    /// the viewer stays frozen after its window was covered or minimised.
+    fn recover_from_skipped_frame(&mut self, status: &wgpu::CurrentSurfaceTexture) {
+        self.redraw_retry_at = Some(std::time::Instant::now() + SKIPPED_FRAME_RETRY);
+
+        let (Some(window), Some(scene), Some(config)) =
+            (&self.window, &self.scene, &self.surface_config)
+        else {
+            return;
+        };
+        // A minimised window has no area on some platforms; there is nothing to configure.
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
+        let ctx = scene.get_gpu_ctx();
+        match status {
+            wgpu::CurrentSurfaceTexture::Outdated => {}
+            wgpu::CurrentSurfaceTexture::Lost => {
+                match ctx.instance.create_surface(window.clone()) {
+                    Ok(surface) => self.surface = Some(surface),
+                    Err(e) => {
+                        eprintln!("[surface] could not recreate the lost surface: {e}");
+                        return;
+                    }
+                }
+            }
+            // Timeout or occluded: the surface is fine, only this frame was not.
+            _ => return,
+        }
+        if let Some(surface) = &self.surface {
+            surface.configure(&ctx.device, config);
+        }
+    }
+
     /// Poll the global OOM flag set by `device.on_uncaptured_error` and degrade
     /// the active tier set instead of letting the next allocation panic.
     ///
@@ -1237,6 +1295,7 @@ impl Viewer {
             close_tier_disabled: false,
             fine_disabled_by_oom: false,
             align_mode_viz: false,
+            redraw_retry_at: None,
         }
     }
 }
