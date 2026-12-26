@@ -3,6 +3,9 @@ use crate::layers::LayerStatus;
 // Settings panel (top right): text rows of a fixed height inside a dark box.
 const SETTINGS_ROW_H: f32 = 20.0;
 const SETTINGS_TEXT_TOP: f32 = 10.0;
+/// Wide enough that each ~37-char row fits on one line in a monospace font; a wrapped row
+/// would push the last ones out of the box.
+const SETTINGS_TEXT_W: f32 = 440.0;
 /// AO, shadows, fog, quality, LOD, smoothing; the layers of the view come on top.
 const SETTINGS_BASE_ROWS: usize = 6;
 
@@ -488,6 +491,14 @@ impl HudRenderer {
         format: wgpu::TextureFormat,
     ) -> Self {
         let mut font_system: glyphon::FontSystem = glyphon::FontSystem::new();
+        // wasm has no system fonts, so cosmic-text's shaper panics with
+        // "no default font found" on the first `set_text`. Embed the project's
+        // monospace font so there is always a default family to fall back to.
+        // Native keeps using the system font db (unchanged appearance).
+        #[cfg(target_arch = "wasm32")]
+        font_system.db_mut().load_font_data(
+            include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec(),
+        );
         let swash_cache: glyphon::SwashCache = glyphon::SwashCache::new();
         let cache: glyphon::Cache = glyphon::Cache::new(device);
         let mut text_atlas: glyphon::TextAtlas =
@@ -535,7 +546,7 @@ impl HudRenderer {
             glyphon::Buffer::new(&mut font_system, glyphon::Metrics::new(18.0, 20.0));
         settings_buffer.set_size(
             &mut font_system,
-            Some(292.0),
+            Some(SETTINGS_TEXT_W),
             Some(SETTINGS_BASE_ROWS as f32 * SETTINGS_ROW_H),
         );
         settings_buffer.set_text(
@@ -736,7 +747,7 @@ impl HudRenderer {
             self.settings_rows = rows;
             self.settings_buffer.set_size(
                 &mut self.font_system,
-                Some(292.0),
+                Some(SETTINGS_TEXT_W),
                 Some(rows as f32 * SETTINGS_ROW_H),
             );
             self.hud_bg
@@ -800,10 +811,10 @@ impl HudRenderer {
                         default_color: glyphon::Color::rgb(255, 255, 255),
                         custom_glyphs: &[],
                     },
-                    //Settings
+                    //Settings (right-aligned panel; width must match settings_buffer's box)
                     glyphon::TextArea {
                         buffer: &self.settings_buffer,
-                        left: w as f32 - 298.0,
+                        left: w as f32 - SETTINGS_TEXT_W - 8.0,
                         top: SETTINGS_TEXT_TOP,
                         scale: 1.0,
                         bounds: glyphon::TextBounds {

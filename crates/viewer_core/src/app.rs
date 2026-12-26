@@ -84,6 +84,15 @@ pub struct ViewerSettings {
     pub lod_mode: u32,
     pub vram_class: VramClass,
     pub initial_view: InitialView,
+    /// Max ray-march distance in metres. Native uses 200 km; weak GPUs (e.g. the
+    /// web build on integrated hardware) want less so sky rays don't iterate far.
+    pub t_max: f32,
+    /// When `true`, request a redraw every frame (native default — smooth sun
+    /// animation, continuous fps). When `false`, render on-demand: only redraw
+    /// while there is active input or a background result pending, so an idle
+    /// view lets the GPU sleep instead of pinning it with a continuous raymarch
+    /// (important for weak GPUs in the browser).
+    pub continuous_render: bool,
 }
 
 /// How the viewer streams (or doesn't) tiles. Tile indices are built by the
@@ -162,6 +171,12 @@ pub struct ViewerCore {
     align_mode_viz: bool, // V key: show all 3 tiers as separate colored surfaces
     /// When to try again after a frame that could not be shown (`None` = last one was).
     redraw_retry_at: Option<Instant>,
+    t_max: f32,
+    continuous_render: bool,
+    /// Last cursor position, for web cursor-drag look (no pointer lock). Only read on
+    /// wasm; native uses raw `device_event` motion under a locked cursor.
+    #[allow(dead_code)]
+    last_cursor: Option<(f64, f64)>,
     // Injected spawner — retained so a base-tier reload can respawn the shadow
     // and AO workers. The tile_source is consumed at construction (each tier
     // worker captures its own clone), so it is not stored.
@@ -330,6 +345,9 @@ impl ViewerCore {
             fine_disabled_by_oom: false,
             align_mode_viz: false,
             redraw_retry_at: None,
+            t_max: settings.t_max,
+            continuous_render: settings.continuous_render,
+            last_cursor: None,
             spawner,
         }
     }
@@ -369,6 +387,23 @@ impl ViewerCore {
         if let Some(surface) = &self.surface {
             surface.configure(&ctx.device, config);
         }
+    }
+
+    /// In on-demand render mode, whether the view still needs to keep redrawing:
+    /// active camera input, a look mode, or a background worker whose result has
+    /// to be polled and drawn. Continuous mode ignores this (always redraws).
+    fn needs_animation(&self) -> bool {
+        if !self.camera.keys_held.is_empty()
+            || self.camera.mouse_look
+            || self.camera.immersive_mode
+            || self.shadow_computing
+            || self.ao_computing
+        {
+            return true;
+        }
+        self.bev_base.as_ref().is_some_and(|b| {
+            b.base.computing || b.close.computing || b.fine.as_ref().is_some_and(|f| f.computing)
+        })
     }
 
     /// Poll the global OOM flag set by `device.on_uncaptured_error` and degrade
@@ -483,18 +518,22 @@ impl ApplicationHandler for ViewerCore {
         // between pressing Start and the viewer initialising.  Do this before any GPU
         // allocations so the surface config, HUD, and scene buffer all use the right size.
         {
+            // Size the scene to the actual window, padding the render width to a
+            // multiple of 64 so `bytes_per_row` (render_width * 4) is 256-byte
+            // aligned for `copy_buffer_to_texture`. Done unconditionally so the
+            // scene's output buffer always matches `render_width` regardless of
+            // what size the shell built the `GpuScene` at — the web canvas is an
+            // arbitrary (non-aligned) full-page size.
             let sz = window.inner_size();
             let actual_w = sz.width.max(1);
             let actual_h = sz.height.max(1);
-            if actual_w != self.width || actual_h != self.height {
-                self.width = actual_w;
-                self.render_width = (actual_w + 63) & !63;
-                self.height = actual_h;
-                self.scene
-                    .as_mut()
-                    .unwrap()
-                    .resize(self.render_width, actual_h);
-            }
+            self.width = actual_w;
+            self.height = actual_h;
+            self.render_width = (actual_w + 63) & !63;
+            self.scene
+                .as_mut()
+                .unwrap()
+                .resize(self.render_width, actual_h);
         }
 
         let scene: &GpuScene = self
@@ -586,8 +625,10 @@ impl ApplicationHandler for ViewerCore {
                 // this frame, so the degradation lands before the next reload tries.
                 self.poll_and_handle_oom();
 
-                // delta time for frame-rate-independent camera movement
-                let dt = self.last_frame.elapsed().as_secs_f32();
+                // delta time for frame-rate-independent camera movement. Clamp so a long
+                // gap (tab backgrounded, a stall, or the first frame after an idle period in
+                // on-demand mode) can't teleport the camera or jump the sun in one step.
+                let dt = self.last_frame.elapsed().as_secs_f32().min(0.1);
                 self.last_frame = Instant::now();
 
                 // cam movements
@@ -933,7 +974,7 @@ impl ApplicationHandler for ViewerCore {
                     self.width as f32 / self.height as f32,
                     sun_dir,
                     step_m,
-                    200_000.0,
+                    self.t_max,
                     self.ao_mode,
                     self.shadows_enabled as u32,
                     self.fog_enabled as u32,
@@ -1011,16 +1052,24 @@ impl ApplicationHandler for ViewerCore {
                     ));
                 }
 
-                self.window
-                    .as_ref()
-                    .expect("no window for window event")
-                    .request_redraw();
+                // Continuous mode redraws every frame; on-demand mode only while
+                // something is animating (input held, look mode, worker pending).
+                if self.continuous_render || self.needs_animation() {
+                    self.window
+                        .as_ref()
+                        .expect("no window for window event")
+                        .request_redraw();
+                }
             }
             WindowEvent::KeyboardInput {
                 device_id: _,
                 event,
                 is_synthetic: _,
             } => {
+                // Wake the render loop so on-demand mode reacts to this input.
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
                 if let winit::keyboard::PhysicalKey::Code(kc) = event.physical_key {
                     if kc == KeyCode::KeyQ && event.state == winit::event::ElementState::Pressed {
                         if !self.camera.immersive_mode {
@@ -1161,26 +1210,54 @@ impl ApplicationHandler for ViewerCore {
             WindowEvent::MouseInput { state, button, .. }
                 if button == winit::event::MouseButton::Left && !self.camera.immersive_mode =>
             {
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
                 match state {
                     winit::event::ElementState::Pressed => {
                         self.camera.mouse_look = true;
-                        let _ = self
-                            .window
-                            .as_ref()
-                            .unwrap()
-                            .set_cursor_grab(winit::window::CursorGrabMode::Locked);
-                        self.window.as_ref().unwrap().set_cursor_visible(false);
+                        // Native: lock the cursor and read raw motion via device_event.
+                        // Web: keep the cursor visible and drive look from CursorMoved
+                        // deltas instead — browser pointer lock is glitchy.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let _ = self
+                                .window
+                                .as_ref()
+                                .unwrap()
+                                .set_cursor_grab(winit::window::CursorGrabMode::Locked);
+                            self.window.as_ref().unwrap().set_cursor_visible(false);
+                        }
                     }
                     winit::event::ElementState::Released => {
                         self.camera.mouse_look = false;
-                        let _ = self
-                            .window
-                            .as_ref()
-                            .unwrap()
-                            .set_cursor_grab(winit::window::CursorGrabMode::None);
-                        self.window.as_ref().unwrap().set_cursor_visible(true);
+                        self.last_cursor = None;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let _ = self
+                                .window
+                                .as_ref()
+                                .unwrap()
+                                .set_cursor_grab(winit::window::CursorGrabMode::None);
+                            self.window.as_ref().unwrap().set_cursor_visible(true);
+                        }
                     }
                 }
+            }
+            // Web drag-look: raw DeviceEvent::MouseMotion is only delivered under pointer
+            // lock on the browser, so derive look deltas from cursor positions instead.
+            #[cfg(target_arch = "wasm32")]
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = (position.x, position.y);
+                if self.camera.mouse_look {
+                    if let Some((lx, ly)) = self.last_cursor {
+                        self.camera.drag_look(pos.0 - lx, pos.1 - ly);
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
+                        }
+                    }
+                }
+                self.last_cursor = Some(pos);
             }
             WindowEvent::Resized(new_size) => {
                 // 1. guard against zero-size (happens on minimize on some platforms)
@@ -1220,6 +1297,11 @@ impl ApplicationHandler for ViewerCore {
                         new_size.width,
                         new_size.height,
                     );
+
+                // Redraw at the new size (on-demand mode would otherwise stay idle).
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
             }
             _ => {}
         }
@@ -1233,6 +1315,10 @@ impl ApplicationHandler for ViewerCore {
     ) {
         if let winit::event::DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
             self.camera.apply_mouse_delta(dx, dy);
+            // Wake the render loop so on-demand mode reacts to look input.
+            if let Some(w) = self.window.as_ref() {
+                w.request_redraw();
+            }
         }
     }
 

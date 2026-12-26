@@ -23,6 +23,7 @@
     body {
       margin: 0;
       height: 100%;
+      overflow: hidden;
       background: #0a0d12;
       color: #c9d1d9;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -60,8 +61,19 @@
       pointer-events: none;
     }
 
+    /* Render at half resolution, then scale 2× to fill the page. winit's web backend
+       sizes the canvas backing store from its CSS *layout* box (× devicePixelRatio), and
+       CSS transforms don't change the layout box — so laying the canvas out at 50vw/50vh
+       and visually scaling it 2× makes the raymarcher render a quarter of the pixels while
+       still covering the whole viewport. The browser upscales the result for free during
+       compositing. This is the main lever for fps; raise the divisor (e.g. 100/3 vw +
+       scale(3)) to go lighter, or use 100vw + no transform for native-resolution sharpness. */
     canvas {
       display: block;
+      width: 50vw;
+      height: 50vh;
+      transform: scale(2);
+      transform-origin: top left;
     }
   </style>
 </head>
@@ -69,8 +81,8 @@
 <body>
   <label id="open" for="file">Open GeoTIFF…</label>
   <input id="file" type="file" accept=".tif,.tiff" />
-  <div id="hint">Pick a geographic GeoTIFF (large tiles are auto-cropped). &nbsp; WASD move
-    · Space/C up/down · Shift boost · left-drag to look.</div>
+  <div id="hint">Pick a GeoTIFF (large tiles are auto-cropped). &nbsp; WASD move · Space/Alt
+    up-down · Shift boost · left-drag (or Q) look · +/− time · [ ] day · E HUD · / AO.</div>
 </body>
 
 </html>

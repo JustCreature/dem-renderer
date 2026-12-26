@@ -123,6 +123,8 @@ impl App {
                         lod_mode: settings.lod_mode,
                         vram_class: settings.vram_budget.to_class(),
                         initial_view: viewer_core::InitialView::default(),
+                        t_max: 200_000.0,
+                        continuous_render: true,
                     },
                 );
                 self.phase = Phase::Viewer(viewer);

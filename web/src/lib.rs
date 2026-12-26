@@ -1,39 +1,45 @@
-//! Browser PoC entry point for the DEM renderer.
+//! Browser shell for the DEM renderer, built on the shared `viewer_core` crate.
 //!
-//! Viewer-only: the launcher / streaming tiers / native I/O are bypassed entirely. The
-//! user clicks the canvas to pick a single GeoTIFF; its bytes are parsed and normals are
-//! computed on a `wasm-bindgen-rayon` worker (SharedArrayBuffer), then the main thread
-//! builds a `GpuScene` and drives the existing compute raymarcher every frame.
+//! Single-tile / static mode: the user picks one GeoTIFF; its bytes are parsed and the
+//! CPU pipeline (normals + an initial shadow sweep) runs on a `wasm-bindgen-rayon` worker
+//! (SharedArrayBuffer). The main thread then builds a `GpuScene`, wraps it in a
+//! `viewer_core::PreparedScene`, and constructs a `viewer_core::ViewerCore` — the very same
+//! camera / render-present / HUD logic the native binary uses. winit events are delegated
+//! to it.
+//!
+//! The two platform seams `viewer_core` abstracts are supplied here for wasm:
+//!   * [`RayonSpawner`] runs the shadow/AO worker loops on the rayon pool (their `recv()`
+//!     blocking is fine on a Web Worker — `Atomics.wait` is allowed off the main thread);
+//!   * [`NoTileSource`] is a stub — `TierSetup::Static` never reads through it (streaming is
+//!     a later evolution of the web build).
 //!
 //! All wgpu handles stay on the main thread (they are `!Send` on wasm-with-atomics); only
-//! plain data (`Heightmap` / `NormalMap`) crosses the worker boundary via an mpsc channel.
+//! plain data (`Heightmap` / `NormalMap` / `ShadowMask` / `Vec<u8>`) crosses the worker
+//! boundary via an mpsc channel.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::io::Cursor;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use wasm_bindgen::prelude::*;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use dem_io::Heightmap;
-use render_gpu::{GpuContext, GpuScene};
+use render_gpu::{GpuContext, GpuScene, VramClass};
 use terrain::{NormalMap, ShadowMask};
+use viewer_core::{
+    INIT_SIM_DAY, INIT_SIM_HOUR, InitialView, PreparedScene, Spawner, TierSetup, TileSource,
+    ViewerCore, ViewerSettings, sun_position,
+};
 
-/// Fixed render target. Width must be a multiple of 64 so `bytes_per_row` (width * 4) is
-/// 256-byte aligned for `copy_buffer_to_texture`. Kept modest because the raymarch is
-/// per-pixel on the GPU and weak/integrated GPUs (e.g. 2019 Intel Macs) otherwise saturate
-/// and stall the macOS compositor. Bump for sharper output on a stronger GPU.
-const RENDER_W: u32 = 640;
-const RENDER_H: u32 = 480;
-
-/// Cap on grid side length. The per-cell GPU buffers (packed normals, f32 shadow) are
-/// 4 bytes/cell and must each stay under WebGPU's default 128 MB storage-binding limit:
+/// Cap on grid side length. The base-tier per-cell GPU buffers (packed normals, f32 shadow)
+/// are 4 bytes/cell and must each stay under WebGPU's default 128 MB storage-binding limit:
 /// 5120² × 4 ≈ 100 MB (safe), whereas 6144² × 4 ≈ 151 MB would exceed it. Larger tiles are
 /// center-cropped to this.
 const MAX_TILE_DIM: usize = 5120;
@@ -41,10 +47,92 @@ const MAX_TILE_DIM: usize = 5120;
 /// Re-export so the page's JS can `await initThreadPool(n)` before any load happens.
 pub use wasm_bindgen_rayon::init_thread_pool;
 
+/// Ray-march far clip on the web build. Lower than the native 200 km so sky rays don't
+/// iterate across the whole world on integrated GPUs.
+const WEB_T_MAX: f32 = 80_000.0;
+
+/// Current browser viewport in CSS pixels. We deliberately render at CSS resolution
+/// (NOT × devicePixelRatio): the canvas still fills the page (CSS `100vw/100vh` upscales
+/// the buffer), but on a 2× retina display this raymarches a quarter of the pixels, which
+/// keeps the frame rate high. Falls back to a sane size if the DOM query fails.
+fn page_size() -> (u32, u32) {
+    let win = web_sys::window().expect("no window");
+    let w = win.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(960.0);
+    let h = win.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(600.0);
+    ((w as u32).max(1), (h as u32).max(1))
+}
+
+// ── platform adapters ───────────────────────────────────────────────────────
+
+/// `viewer_core::Spawner` backed by the global rayon pool. Each worker loop blocks on
+/// `recv()`, permanently occupying one pool thread; the static web build spawns only the
+/// shadow + AO workers, so size the pool (`initThreadPool`) with a few spare threads.
+struct RayonSpawner;
+
+impl Spawner for RayonSpawner {
+    fn spawn(&self, job: Box<dyn FnOnce() + Send + 'static>) {
+        rayon::spawn(job);
+    }
+}
+
+/// Stub `viewer_core::TileSource`. `TierSetup::Static` never calls it (there is no tier
+/// streaming on the web build yet — HTTP Range / in-memory windowing is a later evolution).
+struct NoTileSource;
+
+impl TileSource for NoTileSource {
+    fn read_window(
+        &self,
+        _key: &Path,
+        _centre_crs: (f64, f64),
+        _radius_m: f64,
+        _ifd: usize,
+    ) -> Result<Heightmap, String> {
+        Err("tile streaming is not available on the web build".into())
+    }
+    fn read_full(&self, _key: &Path) -> Result<Heightmap, String> {
+        Err("tile streaming is not available on the web build".into())
+    }
+    fn tile_centre_crs(&self, _key: &Path) -> Result<(f64, f64), String> {
+        Err("tile streaming is not available on the web build".into())
+    }
+    fn ifd_scales(&self, _key: &Path) -> Result<Vec<f64>, String> {
+        Err("tile streaming is not available on the web build".into())
+    }
+}
+
+// ── app state ────────────────────────────────────────────────────────────────
+
 /// CPU-side scene inputs produced off the main thread by the worker pool.
 struct Loaded {
     hm: Heightmap,
     normals: NormalMap,
+    shadow: ShadowMask,
+    ao: Vec<f32>,
+    init: InitialView,
+    lat_rad: f32,
+}
+
+/// GPU + window state held before a tile is loaded (boot phase). Once a tile arrives the
+/// window + surface are moved into the `ViewerCore`.
+struct Boot {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    ctx: GpuContext,
+    /// Kept so the boot-phase teal screen can reconfigure on browser resize before a tile
+    /// is loaded (after that, `ViewerCore` owns the surface and its own resize handling).
+    config: wgpu::SurfaceConfiguration,
+}
+
+struct AppInner {
+    boot: Option<Boot>,
+    viewer: Option<ViewerCore>,
+    /// Set once a load is in flight; the boot redraw loop polls it for the worker result.
+    load_rx: Option<Receiver<Loaded>>,
+    initializing: bool,
+}
+
+struct App {
+    inner: Rc<RefCell<AppInner>>,
 }
 
 #[wasm_bindgen(start)]
@@ -58,27 +146,29 @@ pub fn start() {
 
     console_error_panic_hook::set_once();
     let _ = console_log::init_with_level(log::Level::Info);
-    log::info!("dem-renderer web PoC starting");
+    log::info!("dem-renderer web shell starting (viewer_core)");
 
-    let gfx: Rc<RefCell<Option<Gfx>>> = Rc::new(RefCell::new(None));
+    let inner: Rc<RefCell<AppInner>> = Rc::new(RefCell::new(AppInner {
+        boot: None,
+        viewer: None,
+        load_rx: None,
+        initializing: false,
+    }));
 
     // The picker is a native <input type="file"> opened by the browser itself (via the
     // styled label in index.html). Synthesizing the click from a spawned future loses the
     // user activation and the browser suppresses the dialog — hence the native input.
-    install_file_input(gfx.clone());
+    install_file_input(inner.clone());
 
     let event_loop = EventLoop::new().expect("event loop");
     // On web the loop must not block; spawn_app returns immediately.
     use winit::platform::web::EventLoopExtWebSys;
-    event_loop.spawn_app(App {
-        gfx,
-        initializing: false,
-    });
+    event_loop.spawn_app(App { inner });
 }
 
 /// Listen for the native `#file` input's `change` event (fired after the user picks a
 /// file) and kick off the load.
-fn install_file_input(gfx: Rc<RefCell<Option<Gfx>>>) {
+fn install_file_input(inner: Rc<RefCell<AppInner>>) {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
@@ -98,7 +188,7 @@ fn install_file_input(gfx: Rc<RefCell<Option<Gfx>>>) {
         };
         // Clear the value so re-selecting the same file fires `change` again.
         input_for_cb.set_value("");
-        wasm_bindgen_futures::spawn_local(load_file(file, gfx.clone()));
+        wasm_bindgen_futures::spawn_local(load_file(file, inner.clone()));
     });
     input
         .add_event_listener_with_callback("change", cb.as_ref().unchecked_ref())
@@ -106,47 +196,24 @@ fn install_file_input(gfx: Rc<RefCell<Option<Gfx>>>) {
     cb.forget(); // keep the closure alive for the page lifetime
 }
 
-struct App {
-    gfx: Rc<RefCell<Option<Gfx>>>,
-    initializing: bool,
-}
-
-/// All GPU + scene state. Lives behind `Rc<RefCell<…>>` so the async GPU-init and
-/// file-pick tasks can populate it after the event loop has started.
-struct Gfx {
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    ctx: GpuContext,
-    scene: Option<GpuScene>,
-    /// Set once a load is in flight; the redraw loop polls it for the worker result.
-    load_rx: Option<Receiver<Loaded>>,
-    // Fly camera (WASD + drag-look), mirroring the native viewer's yaw/pitch convention:
-    // forward = [cos(p)·sin(y), -cos(p)·cos(y), sin(p)]; yaw=π looks +y (north), pitch<0 down.
-    pos: [f32; 3],
-    yaw: f32,
-    pitch: f32,
-    move_speed: f32, // m/s (×4 with Shift)
-    keys: HashSet<KeyCode>,
-    dragging: bool,
-    last_cursor: Option<(f64, f64)>,
-    last_t_ms: f64,
-    sun_dir: [f32; 3],
-    step_m: f32,
-    t_max: f32,
-}
-
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.gfx.borrow().is_some() || self.initializing {
-            return;
+        {
+            let g = self.inner.borrow();
+            if g.boot.is_some() || g.viewer.is_some() || g.initializing {
+                return;
+            }
         }
-        self.initializing = true;
+        self.inner.borrow_mut().initializing = true;
 
+        let (init_w, init_h) = page_size();
         let attrs: WindowAttributes = {
             use winit::platform::web::WindowAttributesExtWebSys;
             WindowAttributes::default()
                 .with_title("DEM Renderer (web)")
-                .with_inner_size(winit::dpi::PhysicalSize::new(RENDER_W, RENDER_H))
+                // Start at the full viewport; the canvas CSS (100vw/100vh in index.html) plus
+                // winit's ResizeObserver keep it tracking the page as it resizes.
+                .with_inner_size(winit::dpi::PhysicalSize::new(init_w, init_h))
                 .with_append(true) // append the canvas to <body>
         };
         let window = Arc::new(el.create_window(attrs).expect("create window"));
@@ -161,8 +228,8 @@ impl ApplicationHandler for App {
             }
         }
 
-        // GPU init is async on web — do it off the event-loop callback, then store Gfx.
-        let slot = self.gfx.clone();
+        // GPU init is async on web — do it off the event-loop callback, then store Boot.
+        let inner = self.inner.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let ctx = GpuContext::new_async().await;
             let surface = ctx
@@ -177,12 +244,13 @@ impl ApplicationHandler for App {
                 .copied()
                 .find(|f| *f == wgpu::TextureFormat::Bgra8Unorm)
                 .unwrap_or(caps.formats[0]);
+            let size = window.inner_size();
             let config = wgpu::SurfaceConfiguration {
                 // COPY_DST so the compute output buffer can be blitted into the swapchain.
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format,
-                width: RENDER_W,
-                height: RENDER_H,
+                width: size.width.max(1),
+                height: size.height.max(1),
                 present_mode: wgpu::PresentMode::Fifo, // browsers don't expose Immediate
                 alpha_mode: caps.alpha_modes[0],
                 view_formats: vec![],
@@ -190,319 +258,212 @@ impl ApplicationHandler for App {
             };
             surface.configure(&ctx.device, &config);
 
-            *slot.borrow_mut() = Some(Gfx {
+            let mut g = inner.borrow_mut();
+            g.initializing = false;
+            g.boot = Some(Boot {
                 window: window.clone(),
                 surface,
                 ctx,
-                scene: None,
-                load_rx: None,
-                pos: [0.0; 3],
-                yaw: std::f32::consts::PI,
-                pitch: -0.15,
-                move_speed: 800.0,
-                keys: HashSet::new(),
-                dragging: false,
-                last_cursor: None,
-                last_t_ms: now_ms(),
-                sun_dir: normalize3([0.4, 0.3, 0.85]),
-                step_m: 30.0,
-                t_max: 200_000.0,
+                config,
             });
-            log::info!("GPU ready — click the Open GeoTIFF button to choose a tile");
+            log::info!("GPU ready — click 'Open GeoTIFF…' to choose a tile");
             window.request_redraw();
         });
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let mut guard = self.gfx.borrow_mut();
-        let Some(gfx) = guard.as_mut() else { return };
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let mut g = self.inner.borrow_mut();
 
+        // Once the viewer exists, it owns all event handling.
+        if let Some(viewer) = g.viewer.as_mut() {
+            viewer.window_event(el, id, event);
+            return;
+        }
+
+        // Boot phase: waiting for the GPU and/or a picked tile.
         match event {
             WindowEvent::CloseRequested => el.exit(),
-
-            WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    match event.state {
-                        ElementState::Pressed => {
-                            gfx.keys.insert(code);
-                        }
-                        ElementState::Released => {
-                            gfx.keys.remove(&code);
-                        }
-                    }
-                    gfx.window.request_redraw(); // wake the render loop
-                }
-            }
-
-            // Left-drag on the canvas to look around.
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
-                gfx.dragging = state == ElementState::Pressed;
-                if !gfx.dragging {
-                    gfx.last_cursor = None;
-                }
-                gfx.window.request_redraw();
-            }
-
-            WindowEvent::CursorMoved { position, .. } => {
-                if gfx.dragging {
-                    if let Some((lx, ly)) = gfx.last_cursor {
-                        gfx.yaw += (position.x - lx) as f32 * 0.004;
-                        gfx.pitch = (gfx.pitch - (position.y - ly) as f32 * 0.004).clamp(-1.5, 1.5);
-                    }
-                    gfx.window.request_redraw();
-                }
-                gfx.last_cursor = Some((position.x, position.y));
-            }
-
-            WindowEvent::RedrawRequested => {
-                if gfx.scene.is_none()
-                    && let Some(rx) = &gfx.load_rx
-                    && let Ok(loaded) = rx.try_recv()
+            WindowEvent::Resized(size) => {
+                if size.width > 0
+                    && size.height > 0
+                    && let Some(boot) = g.boot.as_mut()
                 {
-                    gfx.build_scene(loaded);
+                    boot.config.width = size.width;
+                    boot.config.height = size.height;
+                    boot.surface.configure(&boot.ctx.device, &boot.config);
+                    boot.window.request_redraw();
                 }
-                gfx.update();
-                gfx.render();
-                // Keep animating ONLY while there's active input or a load in flight.
-                // Otherwise stop so the GPU goes idle — a continuous full-screen raymarch
-                // pins a weak GPU and stalls the whole macOS UI even at "low CPU".
-                if !gfx.keys.is_empty() || gfx.dragging || gfx.load_rx.is_some() {
-                    gfx.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                // A finished load promotes us into the viewer.
+                let ready = g.load_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+                if let Some(loaded) = ready {
+                    if let Some(boot) = g.boot.take() {
+                        let mut viewer = build_viewer(boot, loaded);
+                        viewer.resumed(el);
+                        g.viewer = Some(viewer);
+                        g.load_rx = None;
+                    }
+                } else {
+                    if let Some(boot) = g.boot.as_ref() {
+                        clear_canvas(boot);
+                        // Keep polling while a load is in flight.
+                        if g.load_rx.is_some() {
+                            boot.window.request_redraw();
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
+
+    fn device_event(&mut self, el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        let mut g = self.inner.borrow_mut();
+        if let Some(viewer) = g.viewer.as_mut() {
+            viewer.device_event(el, id, event);
+        }
+    }
 }
 
-impl Gfx {
-    /// Build the GPU scene from worker-produced CPU data. Shadow + AO are uniform (fully
-    /// lit / unoccluded) for the PoC — the expensive DDA sweeps come later.
-    fn build_scene(&mut self, loaded: Loaded) {
-        let Loaded { hm, normals } = loaded;
-        let n = hm.rows * hm.cols;
-        let shadow = ShadowMask {
-            data: vec![1.0; n],
-            rows: hm.rows,
-            cols: hm.cols,
-        };
-        let ao = vec![1.0_f32; n];
-
-        // Camera: oblique bird's-eye from the south looking north across the tile.
-        let dx = hm.dx_meters as f32;
-        let dy = hm.dy_meters as f32;
-        let w_m = hm.cols as f32 * dx;
-        let h_m = hm.rows as f32 * dy;
-        let max_h = hm
-            .data
-            .iter()
-            .copied()
-            .filter(|v| *v != hm.nodata)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let max_h = if max_h.is_finite() { max_h } else { 1000.0 };
-        let span = w_m.max(h_m);
-
-        // Start the camera CLOSE to the terrain (inside the grid footprint), not staring
-        // across the whole tile — long rays over the full extent are what pin a weak GPU.
-        // Stand ~600 m above the centre cell, looking north and slightly down.
-        let ci = (hm.rows / 2) * hm.cols + hm.cols / 2;
-        let h_center = hm
-            .data
-            .get(ci)
-            .copied()
-            .filter(|v| *v != hm.nodata && v.is_finite())
-            .unwrap_or(max_h * 0.5);
-        self.pos = [w_m * 0.5, h_m * 0.5, h_center + 600.0];
-        self.yaw = std::f32::consts::PI; // +y / north
-        self.pitch = -0.15;
-        // Scale fly speed to the tile so traversal feels consistent across resolutions.
-        self.move_speed = (span * 0.01).clamp(200.0, 3000.0);
-        // Step ~¼ cell near the camera (the shader grows it with distance via its LOD term).
-        self.step_m = (dx / 4.0).max(1.0);
-        // Cap the march distance so rays that miss the terrain (sky) don't iterate to 200 km
-        // — a big per-frame cost on a weak GPU. ~80 km is plenty for a near-ground view.
-        self.t_max = 80_000.0;
-
-        log::info!(
-            "scene: {}x{} cells, {:.0}x{:.0} m, max elev {:.0} m",
-            hm.cols,
-            hm.rows,
-            w_m,
-            h_m,
-            max_h
-        );
-
-        self.scene = Some(GpuScene::new(
-            self.ctx.clone(),
-            &hm,
-            &normals,
-            &shadow,
-            &ao,
-            RENDER_W,
-            RENDER_H,
-        ));
-        self.load_rx = None; // load consumed — allow picking another file
+/// Hide the page chrome (Open button + hint) once a tile is loaded — the canvas is full-page
+/// so they would otherwise sit on top of the viewer's FPS HUD.
+fn hide_chrome() {
+    use wasm_bindgen::JsCast;
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    for id in ["open", "hint"] {
+        if let Some(el) = doc.get_element_by_id(id)
+            && let Ok(el) = el.dyn_into::<web_sys::HtmlElement>()
+        {
+            let _ = el.style().set_property("display", "none");
+        }
     }
+}
 
-    /// Apply WASD/Space/Shift movement for this frame (dt from the wall clock).
-    fn update(&mut self) {
-        let now = now_ms();
-        let dt = (((now - self.last_t_ms) / 1000.0) as f32).clamp(0.0, 0.1);
-        self.last_t_ms = now;
-        if self.scene.is_none() {
+/// Build a `ViewerCore` from the worker-produced CPU data + the boot GPU state.
+fn build_viewer(boot: Boot, loaded: Loaded) -> ViewerCore {
+    hide_chrome();
+
+    let Loaded {
+        hm,
+        normals,
+        shadow,
+        ao,
+        init,
+        lat_rad,
+    } = loaded;
+
+    // Build the scene at the current canvas size; ViewerCore::resumed() re-syncs and pads
+    // the render width to a 64-multiple, so any (non-aligned) full-page size is fine.
+    let size = boot.window.inner_size();
+    let (w, h) = (size.width.max(1), size.height.max(1));
+
+    log::info!(
+        "scene: {}x{} cells, {:.1} m/px, start ({:.4}°, {:.4}°), canvas {w}x{h}",
+        hm.cols,
+        hm.rows,
+        hm.dx_meters,
+        init.cam_lat,
+        init.cam_lon,
+    );
+
+    let scene = GpuScene::new(boot.ctx.clone(), &hm, &normals, &shadow, &ao, w, h);
+    let prepared = PreparedScene {
+        scene,
+        hm: Arc::new(hm),
+        lat_rad,
+        width: w,
+        height: h,
+        cache_path: None,
+    };
+
+    let settings = ViewerSettings {
+        vsync: true, // browsers only expose Fifo anyway
+        ao_mode: 0,  // baked AO is uniform on web; press '/' to cycle modes
+        shadows_enabled: true,
+        fog_enabled: true,
+        vat_mode: 2, // Mid: step_m = dx/5
+        lod_mode: 0,
+        vram_class: VramClass::Low,
+        initial_view: init,
+        t_max: WEB_T_MAX,
+        // On-demand: only render while interacting, so an idle view frees the GPU for the
+        // browser compositor. (Continuous rendering at full-page resolution saturated the
+        // GPU and stalled the whole UI, cursor included.) Combined with the half-resolution
+        // canvas (see index.html), interaction stays smooth because each frame is cheap.
+        continuous_render: false,
+    };
+
+    ViewerCore::new(
+        boot.window,
+        boot.surface,
+        prepared,
+        settings,
+        TierSetup::Static,
+        Arc::new(NoTileSource),
+        Arc::new(RayonSpawner),
+    )
+}
+
+/// Boot-phase clear so the canvas is visibly alive before a tile is loaded.
+fn clear_canvas(boot: &Boot) {
+    let frame = match boot.surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+        _ => return,
+    };
+    let view = frame
+        .texture
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = boot
+        .ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("clear") });
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                // Distinct teal so the canvas confirms GPU init + render loop are alive.
+                load: wgpu::LoadOp::Clear(wgpu::Color {
+                    r: 0.0,
+                    g: 0.45,
+                    b: 0.5,
+                    a: 1.0,
+                }),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    boot.ctx.queue.submit([encoder.finish()]);
+    frame.present();
+}
+
+/// Read the selected file's bytes via the File API, then offload parse + the CPU pipeline
+/// onto the rayon worker pool. The result returns via an mpsc channel stored in
+/// `AppInner::load_rx`, polled by the boot redraw loop.
+async fn load_file(file: web_sys::File, inner: Rc<RefCell<AppInner>>) {
+    {
+        let g = inner.borrow();
+        if g.viewer.is_some() {
+            log::warn!("a tile is already loaded — reload is not supported in this build");
             return;
         }
-
-        let boost = if self.keys.contains(&KeyCode::ShiftLeft) {
-            4.0
-        } else {
-            1.0
-        };
-        let v = self.move_speed * boost * dt;
-        let (sy, cy) = (self.yaw.sin(), self.yaw.cos());
-        let fwd_h = [sy, -cy]; // horizontal forward (unit)
-        let right = [-cy, -sy]; // fwd_h × up
-        let k = &self.keys;
-        if k.contains(&KeyCode::KeyW) {
-            self.pos[0] += fwd_h[0] * v;
-            self.pos[1] += fwd_h[1] * v;
-        }
-        if k.contains(&KeyCode::KeyS) {
-            self.pos[0] -= fwd_h[0] * v;
-            self.pos[1] -= fwd_h[1] * v;
-        }
-        if k.contains(&KeyCode::KeyD) {
-            self.pos[0] += right[0] * v;
-            self.pos[1] += right[1] * v;
-        }
-        if k.contains(&KeyCode::KeyA) {
-            self.pos[0] -= right[0] * v;
-            self.pos[1] -= right[1] * v;
-        }
-        if k.contains(&KeyCode::Space) {
-            self.pos[2] += v;
-        }
-        if k.contains(&KeyCode::KeyC) {
-            self.pos[2] -= v;
-        }
-    }
-
-    /// Camera target from yaw/pitch (matches the native viewer's forward convention).
-    fn look_at(&self) -> [f32; 3] {
-        let (sp, cp) = (self.pitch.sin(), self.pitch.cos());
-        let (sy, cy) = (self.yaw.sin(), self.yaw.cos());
-        let fwd = [cp * sy, -cp * cy, sp];
-        [
-            self.pos[0] + fwd[0],
-            self.pos[1] + fwd[1],
-            self.pos[2] + fwd[2],
-        ]
-    }
-
-    fn render(&mut self) {
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                t
-            }
-            _ => return,
-        };
-
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-
-        match &self.scene {
-            // Nothing loaded yet — clear to a dark slate so the canvas is visibly alive.
-            None => {
-                let view = frame
-                    .texture
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("clear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            // Deliberately distinct from the page background so a teal
-                            // canvas confirms GPU init + the render loop are alive (vs the
-                            // CSS background showing through because nothing rendered).
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.0,
-                                g: 0.45,
-                                b: 0.5,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
-            Some(scene) => {
-                scene.dispatch_frame(
-                    &mut encoder,
-                    self.pos,
-                    self.look_at(),
-                    70.0,
-                    RENDER_W as f32 / RENDER_H as f32,
-                    self.sun_dir,
-                    self.step_m,
-                    self.t_max,
-                    0, // ao_mode
-                    0, // shadows_enabled (uniform shadow buffer → off is correct)
-                    0, // fog_enabled
-                    0, // vat_mode
-                    0, // lod_mode
-                    0.0, // smooth_radius_m
-                    0, // align_mode
-                );
-                encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: scene.get_output_buffer(),
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(RENDER_W * 4),
-                            rows_per_image: None,
-                        },
-                    },
-                    frame.texture.as_image_copy(),
-                    wgpu::Extent3d {
-                        width: RENDER_W,
-                        height: RENDER_H,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-        }
-
-        self.ctx.queue.submit([encoder.finish()]);
-        frame.present();
-    }
-}
-
-/// Read the selected file's bytes via the File API, then offload parse + normals onto the
-/// rayon worker pool. The result returns via an mpsc channel stored in `Gfx::load_rx`,
-/// polled by the redraw loop.
-async fn load_file(file: web_sys::File, slot: Rc<RefCell<Option<Gfx>>>) {
-    match slot.borrow().as_ref() {
-        None => {
+        if g.boot.is_none() {
             log::warn!("GPU not ready yet — pick again in a moment");
             return;
         }
-        Some(g) if g.load_rx.is_some() => {
+        if g.load_rx.is_some() {
             log::info!("a load is already in progress");
             return;
         }
-        _ => {}
     }
 
     let name = file.name();
@@ -517,9 +478,12 @@ async fn load_file(file: web_sys::File, slot: Rc<RefCell<Option<Gfx>>>) {
     log::info!("read {} bytes from {name}", bytes.len());
 
     let (tx, rx) = std::sync::mpsc::channel::<Loaded>();
-    if let Some(gfx) = slot.borrow_mut().as_mut() {
-        gfx.load_rx = Some(rx);
-        gfx.window.request_redraw();
+    {
+        let mut g = inner.borrow_mut();
+        g.load_rx = Some(rx);
+        if let Some(boot) = g.boot.as_ref() {
+            boot.window.request_redraw();
+        }
     }
 
     // Runs on a SharedArrayBuffer-backed Web Worker via the global rayon pool.
@@ -532,20 +496,69 @@ async fn load_file(file: web_sys::File, slot: Rc<RefCell<Option<Gfx>>>) {
 }
 
 fn load_from_bytes(bytes: Vec<u8>) -> Result<Loaded, String> {
-    let mut hm = dem_io::parse_geotiff_auto_reader(std::io::Cursor::new(bytes))
-        .map_err(|e| format!("{e:?}"))?;
+    let mut hm = dem_io::parse_geotiff_auto_reader(Cursor::new(bytes)).map_err(|e| format!("{e:?}"))?;
     if hm.cols > MAX_TILE_DIM || hm.rows > MAX_TILE_DIM {
         let (oc, or) = (hm.cols, hm.rows);
         hm = center_crop(hm, MAX_TILE_DIM);
         log::info!("tile {oc}x{or} center-cropped to {}x{}", hm.cols, hm.rows);
     }
-    let normals = terrain::compute_normals_vector(&hm);
-    Ok(Loaded { hm, normals })
+    dem_io::clamp_nodata_to_sea(&mut hm);
+
+    let normals = terrain::compute_normals_vector_par(&hm);
+
+    let (lat, lon) = tile_centre_wgs84(&hm);
+    let lat_rad = (lat as f32).to_radians();
+
+    // Real initial shadow (one DDA sweep, affordable). AO is left uniform — the 16-azimuth
+    // sweep is too slow per-load on wasm; the user can still toggle AO modes (flat) later.
+    let (az, el) = sun_position(lat_rad, INIT_SIM_DAY, INIT_SIM_HOUR);
+    let shadow = terrain::compute_shadow_vector_par_with_azimuth(&hm, az, el, 200.0);
+    let ao = vec![1.0f32; hm.rows * hm.cols];
+
+    let cam_elev = centre_elev(&hm) + 600.0;
+    let init = InitialView {
+        cam_lat: lat,
+        cam_lon: lon,
+        cam_elev,
+        yaw: std::f32::consts::PI, // look +y / north
+        pitch: -0.15,
+    };
+
+    Ok(Loaded {
+        hm,
+        normals,
+        shadow,
+        ao,
+        init,
+        lat_rad,
+    })
 }
 
-/// Center-crop a heightmap to at most `max`×`max` cells. CRS origins are left unchanged —
-/// the PoC camera works in local metres from the grid corner, so the absolute georeference
-/// offset doesn't matter here.
+/// WGS84 centre of the heightmap (geographic: from degree origin; projected: via CRS).
+fn tile_centre_wgs84(hm: &Heightmap) -> (f64, f64) {
+    if dem_io::crs::is_geographic(&hm.crs_proj4) {
+        let lon = hm.crs_origin_x + hm.cols as f64 * 0.5 * hm.dx_deg;
+        let lat = hm.crs_origin_y + hm.rows as f64 * 0.5 * hm.dy_deg; // dy_deg is negative
+        (lat, lon)
+    } else {
+        let e = hm.crs_origin_x + hm.cols as f64 * 0.5 * hm.dx_meters;
+        let n = hm.crs_origin_y - hm.rows as f64 * 0.5 * hm.dy_meters;
+        dem_io::crs::to_wgs84(e, n, &hm.crs_proj4).unwrap_or((hm.origin_lat, hm.origin_lon))
+    }
+}
+
+/// Elevation of the centre cell (fallback 1000 m), used for the start camera height.
+fn centre_elev(hm: &Heightmap) -> f32 {
+    let ci = (hm.rows / 2) * hm.cols + hm.cols / 2;
+    hm.data
+        .get(ci)
+        .copied()
+        .filter(|v| *v != hm.nodata && v.is_finite())
+        .unwrap_or(1000.0)
+}
+
+/// Center-crop a heightmap to at most `max`×`max` cells, shifting the CRS origin so the
+/// georeference stays correct for the cropped window.
 fn center_crop(hm: Heightmap, max: usize) -> Heightmap {
     let cols = hm.cols.min(max);
     let rows = hm.rows.min(max);
@@ -556,23 +569,31 @@ fn center_crop(hm: Heightmap, max: usize) -> Heightmap {
         let s = (r0 + r) * hm.cols + c0;
         data.extend_from_slice(&hm.data[s..s + cols]);
     }
+    // Shift the origin to the new top-left corner so latlon_to_tile_metres stays correct.
+    let (origin_lon, origin_lat, crs_origin_x, crs_origin_y) =
+        if dem_io::crs::is_geographic(&hm.crs_proj4) {
+            (
+                hm.origin_lon + c0 as f64 * hm.dx_deg,
+                hm.origin_lat + r0 as f64 * hm.dy_deg,
+                hm.crs_origin_x + c0 as f64 * hm.dx_deg,
+                hm.crs_origin_y + r0 as f64 * hm.dy_deg,
+            )
+        } else {
+            (
+                hm.origin_lon,
+                hm.origin_lat,
+                hm.crs_origin_x + c0 as f64 * hm.dx_meters,
+                hm.crs_origin_y - r0 as f64 * hm.dy_meters,
+            )
+        };
     Heightmap {
         data,
         rows,
         cols,
+        origin_lon,
+        origin_lat,
+        crs_origin_x,
+        crs_origin_y,
         ..hm
     }
-}
-
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-    [v[0] / len, v[1] / len, v[2] / len]
-}
-
-/// Monotonic-ish wall clock in milliseconds (std::time::Instant panics on wasm).
-fn now_ms() -> f64 {
-    web_sys::window()
-        .and_then(|w| w.performance())
-        .map(|p| p.now())
-        .unwrap_or(0.0)
 }

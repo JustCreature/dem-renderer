@@ -104,6 +104,16 @@ impl FlyCamera {
         ]
     }
 
+    /// Cursor-drag look: visible cursor, no pointer lock, deltas from successive
+    /// cursor positions. Used by the web shell, where raw `DeviceEvent::MouseMotion`
+    /// is only delivered under pointer lock (which is glitchy in the browser). The
+    /// caller gates this on an active drag.
+    pub fn drag_look(&mut self, dx: f64, dy: f64) {
+        const DRAG_SENSITIVITY: f32 = 0.004;
+        self.yaw += dx as f32 * DRAG_SENSITIVITY;
+        self.pitch = (self.pitch - dy as f32 * DRAG_SENSITIVITY).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+    }
+
     /// Apply a raw mouse-motion delta to yaw/pitch. No-op unless a look mode is
     /// active. Non-immersive (left-drag) look inverts the delta, matching the
     /// original behaviour.
