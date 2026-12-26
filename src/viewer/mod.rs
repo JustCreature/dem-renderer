@@ -37,9 +37,14 @@ use crate::viewer::hud_renderer::HudRenderer;
 use self::geo::{latlon_to_tile_metres, sun_position};
 use self::scene_init::{INIT_SIM_DAY, INIT_SIM_HOUR, compute_ao_cropped};
 use self::tiers::{
-    AO_DRIFT_THRESHOLD_M, BevBaseState, TierRadii, cross_crs_world_origin_and_extent, tier_radii,
+    AO_DRIFT_THRESHOLD_M, BevBaseState, TierRadii, base_drift_threshold_deg,
+    cross_crs_world_origin_and_extent, tier_radii,
 };
-use crate::consts::{GPU_SAFE_PX, M_PER_DEG};
+use crate::consts::GPU_SAFE_PX;
+
+/// Pause before the next attempt when a frame could not be shown. Without a `present()`
+/// nothing paces the loop, so redrawing at once would spin a hidden window at 100 % CPU.
+const SKIPPED_FRAME_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub(crate) struct Viewer {
     scene: Option<GpuScene>,
@@ -448,17 +453,10 @@ impl ApplicationHandler for Viewer {
                         }
                         self.hm = data.hm;
                         // Recalibrate drift threshold to match the actual loaded window.
-                        let new_half_m = (self.hm.cols as f64 * self.hm.dx_meters)
-                            .min(self.hm.rows as f64 * self.hm.dy_meters)
-                            * 0.5;
-                        let new_thresh = self.tier_radii.base_drift_m.min(new_half_m * 0.5);
-                        // Geographic base tracks position in degrees; convert the metre threshold.
-                        let new_thresh_unit = if dem_io::crs::is_geographic(&self.hm.crs_proj4) {
-                            new_thresh / M_PER_DEG
-                        } else {
-                            new_thresh
-                        };
-                        bev_base.base.update_threshold(new_thresh_unit);
+                        bev_base.base.update_threshold(base_drift_threshold_deg(
+                            &self.hm,
+                            self.tier_radii.base_drift_m,
+                        ));
                         // close and fine tier offsets were relative to the old base origin — must reload
                         bev_base.close.invalidate();
                         if let Some(ref mut fine) = bev_base.fine {

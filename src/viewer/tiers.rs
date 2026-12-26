@@ -133,10 +133,16 @@ pub(super) struct TierData {
 ///
 /// `last_cx`/`last_cy` store WGS84 (lat, lon) in degrees.
 /// `drift_threshold_m` is stored in degrees (metres / M_PER_DEG).
+///
+/// The worker answers every request: `Some` with the new window, or `None` when there is
+/// nothing to show there (no tile covers the spot, or reading it failed). Without that
+/// second answer `computing` would stay set and the tier would never load again.
 pub(super) struct StreamingTier {
     pub(super) tx: mpsc::SyncSender<(f64, f64)>,
-    rx: mpsc::Receiver<TierData>,
+    rx: mpsc::Receiver<Option<TierData>>,
     pub(super) computing: bool,
+    /// Centre of the last request sent to the worker.
+    requested: (f64, f64),
     last_cx: f64,
     last_cy: f64,
     drift_threshold_m: f64,
@@ -145,7 +151,7 @@ pub(super) struct StreamingTier {
 impl StreamingTier {
     pub(super) fn new(
         tx: mpsc::SyncSender<(f64, f64)>,
-        rx: mpsc::Receiver<TierData>,
+        rx: mpsc::Receiver<Option<TierData>>,
         init_cx: f64,
         init_cy: f64,
         drift_threshold_m: f64,
@@ -154,6 +160,7 @@ impl StreamingTier {
             tx,
             rx,
             computing: false,
+            requested: (init_cx, init_cy),
             last_cx: init_cx,
             last_cy: init_cy,
             drift_threshold_m,
@@ -172,6 +179,7 @@ impl StreamingTier {
     pub(super) fn try_trigger(&mut self, e: f64, n: f64) -> bool {
         if self.tx.try_send((e, n)).is_ok() {
             self.computing = true;
+            self.requested = (e, n);
             true
         } else {
             false
@@ -180,16 +188,18 @@ impl StreamingTier {
 
     /// Poll for a finished bundle. On success, clears `computing` and
     /// updates `last_cx`/`last_cy` from the bundle's centre coordinates.
+    ///
+    /// When the worker found nothing, the requested spot becomes the new centre: the
+    /// next attempt waits until the camera has drifted again instead of repeating the
+    /// same failing request every frame.
     pub(super) fn try_recv(&mut self) -> Option<TierData> {
-        match self.rx.try_recv() {
-            Ok(data) => {
-                self.computing = false;
-                self.last_cx = data.centre_lat;
-                self.last_cy = data.centre_lon;
-                Some(data)
-            }
-            Err(_) => None,
-        }
+        let reply = self.rx.try_recv().ok()?;
+        self.computing = false;
+        (self.last_cx, self.last_cy) = match &reply {
+            Some(data) => (data.centre_lat, data.centre_lon),
+            None => self.requested,
+        };
+        reply
     }
 
     /// Force-reset drift tracking so `needs_reload` returns true on the next check.
@@ -209,6 +219,70 @@ impl StreamingTier {
     pub(super) fn update_threshold(&mut self, new_threshold_m: f64) {
         self.drift_threshold_m = new_threshold_m;
     }
+}
+
+/// Drift threshold of the base tier in degrees, the unit `StreamingTier` works in for
+/// every CRS (the camera position it gets is always WGS84 lat/lon).
+///
+/// Capped to half the actual window half-extent so that the camera always stays inside the
+/// loaded window between reloads. For large-overview tiles the window >> the base radius
+/// and the preset wins; for GPU-capped tiles (e.g. 1m NZ LiDAR, 8192 px = 8 km) the derived
+/// value is much smaller.
+pub(super) fn base_drift_threshold_deg(hm: &Heightmap, preset_drift_m: f64) -> f64 {
+    let half_m = (hm.cols as f64 * hm.dx_meters).min(hm.rows as f64 * hm.dy_meters) * 0.5;
+    preset_drift_m.min(half_m * 0.5) / M_PER_DEG
+}
+
+/// Worker loop shared by all tiers: answer every `(lat, lon)` request until either side
+/// hangs up. `load` returns `None` when there is nothing to show at that spot.
+fn serve_requests<T>(
+    requests: &mpsc::Receiver<(f64, f64)>,
+    replies: &mpsc::Sender<Option<T>>,
+    mut load: impl FnMut(f64, f64) -> Option<T>,
+) {
+    while let Ok((lat, lon)) = requests.recv() {
+        if replies.send(load(lat, lon)).is_err() {
+            break;
+        }
+    }
+}
+
+/// `extract_window` that logs a failure and turns it into `None`.
+fn read_window(
+    path: &std::path::Path,
+    centre_crs: (f64, f64),
+    radius: f64,
+    ifd: usize,
+) -> Option<Heightmap> {
+    extract_window(path, centre_crs, radius, ifd)
+        .inspect_err(|e| eprintln!("[tier] could not read {}: {e}", path.display()))
+        .ok()
+}
+
+/// Merge the windows read from the base tiles into one heightmap; `None` without windows.
+///
+/// Geographic windows always go through the stitcher, even a single one: `extract_window`
+/// leaves degrees in `dx_meters` and nothing in `dx_deg`, and the stitcher is what turns
+/// them into the metres and degrees everything downstream relies on.
+fn merge_base_windows(
+    windows: Vec<Heightmap>,
+    is_geo: bool,
+    (lat, lon): (f64, f64),
+    (radius_deg_lat, radius_deg_lon): (f64, f64),
+) -> Option<Heightmap> {
+    if windows.is_empty() {
+        return None;
+    }
+    if windows.len() == 1 && !is_geo {
+        return windows.into_iter().next();
+    }
+    Some(stitch_windows_geographic(
+        windows,
+        lon,
+        lat,
+        radius_deg_lon,
+        radius_deg_lat,
+    ))
 }
 
 /// Find the finest IFD level where scale ≥ `min_scale_m` and window fits in `max_px`.
@@ -258,47 +332,37 @@ impl BevBaseState {
 
         // base worker
         let (base_tx, base_worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-        let (base_worker_tx, base_rx) = mpsc::channel::<TierData>();
+        let (base_worker_tx, base_rx) = mpsc::channel::<Option<TierData>>();
         let base_idx = Arc::clone(&base_index);
         let lat_rad_b = lat_rad;
         std::thread::spawn(move || {
-            while let Ok((lat, lon)) = base_worker_rx.recv() {
+            serve_requests(&base_worker_rx, &base_worker_tx, |lat, lon| {
                 let radius_deg_lat = base_radius_m / M_PER_DEG;
                 let radius_deg_lon = base_radius_m / (M_PER_DEG * lat.to_radians().cos());
                 let overlapping = tiles_overlapping_wgs84(&base_idx, lat, lon, base_radius_m);
-                if overlapping.is_empty() {
-                    continue;
-                }
                 // Convert camera to the first entry's CRS for AO and cap_to_gpu_limit.
-                let first = &base_idx[overlapping[0]];
-                let Ok((cam_cx, cam_cy)) = dem_io::crs::from_wgs84(lat, lon, &first.crs_proj4)
-                else {
-                    continue;
-                };
+                let first = &base_idx[*overlapping.first()?];
+                let (cam_cx, cam_cy) = dem_io::crs::from_wgs84(lat, lon, &first.crs_proj4).ok()?;
                 let is_geo = dem_io::crs::is_geographic(&first.crs_proj4);
                 let windows: Vec<_> = overlapping
                     .iter()
                     .filter_map(|&i| {
                         let e = &base_idx[i];
-                        let Ok((cx, cy)) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4) else {
-                            return None;
-                        };
+                        let (cx, cy) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4).ok()?;
                         let radius = if is_geo {
                             radius_deg_lon.max(radius_deg_lat)
                         } else {
                             base_radius_m
                         };
-                        extract_window(&e.path, (cx, cy), radius, e.ifd).ok()
+                        read_window(&e.path, (cx, cy), radius, e.ifd)
                     })
                     .collect();
-                if windows.is_empty() {
-                    continue;
-                }
-                let raw = if windows.len() == 1 {
-                    windows.into_iter().next().unwrap()
-                } else {
-                    stitch_windows_geographic(windows, lon, lat, radius_deg_lon, radius_deg_lat)
-                };
+                let raw = merge_base_windows(
+                    windows,
+                    is_geo,
+                    (lat, lon),
+                    (radius_deg_lat, radius_deg_lon),
+                )?;
                 let mut hm = cap_to_gpu_limit(raw, cam_cx, cam_cy);
                 dem_io::clamp_nodata_to_sea(&mut hm);
                 let hm = Arc::new(hm);
@@ -319,23 +383,18 @@ impl BevBaseState {
                 let gpu_hm_mips = render_gpu::gen_hm_mip_bytes(&gpu_hm_f16, hm.cols, hm.rows);
                 let gpu_normals_u32 = render_gpu::pack_normals_u32_bytes(&normals.nx, &normals.ny);
                 let gpu_ao_u8 = render_gpu::pack_ao_u8(&ao);
-                if base_worker_tx
-                    .send(TierData {
-                        hm,
-                        shadow,
-                        centre_lat: lat,
-                        centre_lon: lon,
-                        gpu_normals_rg16: vec![],
-                        gpu_normals_u32,
-                        gpu_hm_f16,
-                        gpu_hm_mips,
-                        gpu_ao_u8,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+                Some(TierData {
+                    hm,
+                    shadow,
+                    centre_lat: lat,
+                    centre_lon: lon,
+                    gpu_normals_rg16: vec![],
+                    gpu_normals_u32,
+                    gpu_hm_f16,
+                    gpu_hm_mips,
+                    gpu_ao_u8,
+                })
+            });
         });
 
         // close worker
@@ -347,24 +406,16 @@ impl BevBaseState {
         let recent_5m_fine = Arc::clone(&recent_5m);
 
         let (hm5m_tx, hm5m_worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-        let (hm5m_worker_tx, hm5m_rx) = mpsc::channel::<TierData>();
+        let (hm5m_worker_tx, hm5m_rx) = mpsc::channel::<Option<TierData>>();
         let close_idx = Arc::clone(&close_index);
         let lat_rad_5m = lat_rad;
         let base_hm_close = Arc::clone(hm);
         std::thread::spawn(move || {
-            while let Ok((lat, lon)) = hm5m_worker_rx.recv() {
+            serve_requests(&hm5m_worker_rx, &hm5m_worker_tx, |lat, lon| {
                 let overlapping = tiles_overlapping_wgs84(&close_idx, lat, lon, close_radius_m);
-                if overlapping.is_empty() {
-                    continue;
-                }
-                let entry = &close_idx[overlapping[0]];
-                let Ok((cx, cy)) = dem_io::crs::from_wgs84(lat, lon, &entry.crs_proj4) else {
-                    continue;
-                };
-                let Ok(hm5m_raw) = extract_window(&entry.path, (cx, cy), close_radius_m, entry.ifd)
-                else {
-                    continue;
-                };
+                let entry = &close_idx[*overlapping.first()?];
+                let (cx, cy) = dem_io::crs::from_wgs84(lat, lon, &entry.crs_proj4).ok()?;
+                let hm5m_raw = read_window(&entry.path, (cx, cy), close_radius_m, entry.ifd)?;
                 let mut hm5m_raw = cap_to_gpu_limit(hm5m_raw, cx, cy);
                 dem_io::fill_nodata_from_base(&mut hm5m_raw, &base_hm_close);
                 dem_io::clamp_nodata_to_sea(&mut hm5m_raw);
@@ -380,23 +431,18 @@ impl BevBaseState {
                 // Use the *requested* centre, not the geometric window centre.
                 // Near a tile edge the window is clipped, so its geometric centre drifts
                 // away from the camera — triggering an infinite reload loop.
-                if hm5m_worker_tx
-                    .send(TierData {
-                        hm: hm5m,
-                        shadow,
-                        centre_lat: lat,
-                        centre_lon: lon,
-                        gpu_normals_rg16,
-                        gpu_normals_u32: vec![],
-                        gpu_hm_f16: vec![],
-                        gpu_hm_mips: vec![],
-                        gpu_ao_u8: vec![],
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+                Some(TierData {
+                    hm: hm5m,
+                    shadow,
+                    centre_lat: lat,
+                    centre_lon: lon,
+                    gpu_normals_rg16,
+                    gpu_normals_u32: vec![],
+                    gpu_hm_f16: vec![],
+                    gpu_hm_mips: vec![],
+                    gpu_ao_u8: vec![],
+                })
+            });
         });
 
         // blocking initial close-tier load
@@ -461,39 +507,28 @@ impl BevBaseState {
             None
         } else {
             let (hm1m_tx, hm1m_worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-            let (hm1m_worker_tx, hm1m_rx) = mpsc::channel::<TierData>();
+            let (hm1m_worker_tx, hm1m_rx) = mpsc::channel::<Option<TierData>>();
             let fine_idx = Arc::clone(&fine_index);
             let lat_rad_1m = lat_rad;
             let recent_5m_w = recent_5m_fine;
             std::thread::spawn(move || {
-                while let Ok((lat, lon)) = hm1m_worker_rx.recv() {
+                serve_requests(&hm1m_worker_rx, &hm1m_worker_tx, |lat, lon| {
                     let overlapping = tiles_overlapping_wgs84(&fine_idx, lat, lon, fine_radius_m);
-                    if overlapping.is_empty() {
-                        continue;
-                    }
-                    let entry = &fine_idx[overlapping[0]];
-                    let Ok((e_tile, n_tile)) = dem_io::crs::from_wgs84(lat, lon, &entry.crs_proj4)
-                    else {
-                        continue;
-                    };
+                    let entry = &fine_idx[*overlapping.first()?];
+                    let (e_tile, n_tile) =
+                        dem_io::crs::from_wgs84(lat, lon, &entry.crs_proj4).ok()?;
                     let windows: Vec<_> = overlapping
                         .iter()
                         .filter_map(|&i| {
                             let e = &fine_idx[i];
-                            let Ok((et, nt)) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4)
-                            else {
-                                return None;
-                            };
-                            extract_window(&e.path, (et, nt), fine_radius_m, e.ifd).ok()
+                            let (et, nt) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4).ok()?;
+                            read_window(&e.path, (et, nt), fine_radius_m, e.ifd)
                         })
                         .collect();
-                    if windows.is_empty() {
-                        continue;
-                    }
-                    let raw1m = if windows.len() == 1 {
-                        windows.into_iter().next().unwrap()
-                    } else {
-                        stitch_windows(windows, e_tile, n_tile, fine_radius_m)
+                    let raw1m = match windows.len() {
+                        0 => return None,
+                        1 => windows.into_iter().next()?,
+                        _ => stitch_windows(windows, e_tile, n_tile, fine_radius_m),
                     };
                     let mut raw1m = cap_to_gpu_limit(raw1m, e_tile, n_tile);
                     if let Ok(g) = recent_5m_w.lock()
@@ -509,23 +544,18 @@ impl BevBaseState {
                         terrain::compute_shadow_vector_par_with_azimuth(&hm1m, az, el, 200.0);
                     let gpu_normals_rg16 =
                         render_gpu::pack_normals_rg16_bytes(&normals.nx, &normals.ny);
-                    if hm1m_worker_tx
-                        .send(TierData {
-                            hm: hm1m,
-                            shadow,
-                            centre_lat: lat,
-                            centre_lon: lon,
-                            gpu_normals_rg16,
-                            gpu_normals_u32: vec![],
-                            gpu_hm_f16: vec![],
-                            gpu_hm_mips: vec![],
-                            gpu_ao_u8: vec![],
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                    Some(TierData {
+                        hm: hm1m,
+                        shadow,
+                        centre_lat: lat,
+                        centre_lon: lon,
+                        gpu_normals_rg16,
+                        gpu_normals_u32: vec![],
+                        gpu_hm_f16: vec![],
+                        gpu_hm_mips: vec![],
+                        gpu_ao_u8: vec![],
+                    })
+                });
             });
             Some(StreamingTier::new(
                 hm1m_tx,
@@ -536,13 +566,7 @@ impl BevBaseState {
             ))
         };
 
-        // Base drift threshold: cap to half the actual window half-extent so that the camera
-        // always stays inside the loaded window between reloads.  For large-overview tiles
-        // the window >> base_radius_m and the constant wins; for GPU-capped tiles
-        // (e.g. 1m NZ LiDAR, 8192 px = 8 km) the derived value is much smaller.
-        let base_half_m = (hm.cols as f64 * hm.dx_meters).min(hm.rows as f64 * hm.dy_meters) * 0.5;
-        let effective_base_threshold = radii.base_drift_m.min(base_half_m * 0.5);
-        let base_drift_deg = effective_base_threshold / M_PER_DEG;
+        let base_drift_deg = base_drift_threshold_deg(hm, radii.base_drift_m);
 
         BevBaseState {
             base: StreamingTier::new(base_tx, base_rx, cam_lat, cam_lon, base_drift_deg),
@@ -783,7 +807,7 @@ mod tests {
     fn streaming_tier(init_cx: f64, init_cy: f64, drift_m: f64) -> StreamingTier {
         // Worker-side endpoints are dropped immediately; these tests never send.
         let (tx, _worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-        let (_worker_tx, rx) = mpsc::channel::<TierData>();
+        let (_worker_tx, rx) = mpsc::channel::<Option<TierData>>();
         StreamingTier::new(tx, rx, init_cx, init_cy, drift_m)
     }
 
@@ -821,13 +845,13 @@ mod tests {
     #[test]
     fn try_recv_updates_centre_and_clears_computing() {
         let (tx, _worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
-        let (worker_tx, rx) = mpsc::channel::<TierData>();
+        let (worker_tx, rx) = mpsc::channel::<Option<TierData>>();
         let mut t = StreamingTier::new(tx, rx, 0.0, 0.0, 100.0);
         t.computing = true;
 
         let hm = Arc::new(proj_hm(2, 2));
         worker_tx
-            .send(TierData {
+            .send(Some(TierData {
                 hm,
                 shadow: ShadowMask {
                     data: vec![1.0; 4],
@@ -841,7 +865,7 @@ mod tests {
                 gpu_hm_f16: Vec::new(),
                 gpu_hm_mips: Vec::new(),
                 gpu_ao_u8: Vec::new(),
-            })
+            }))
             .expect("send");
 
         let got = t.try_recv().expect("a bundle is queued");
@@ -855,5 +879,85 @@ mod tests {
     fn try_recv_returns_none_when_idle() {
         let mut t = streaming_tier(0.0, 0.0, 100.0);
         assert!(t.try_recv().is_none());
+    }
+
+    #[test]
+    fn tier_recovers_after_leaving_the_coverage() {
+        // A worker that has data only north of 47°, like a tier at its coverage edge.
+        let (tx, worker_rx) = mpsc::sync_channel::<(f64, f64)>(1);
+        let (worker_tx, rx) = mpsc::channel::<Option<TierData>>();
+        let worker = std::thread::spawn(move || {
+            serve_requests(&worker_rx, &worker_tx, |lat, lon| {
+                (lat > 47.0).then(|| TierData {
+                    hm: Arc::new(proj_hm(2, 2)),
+                    shadow: ShadowMask {
+                        data: vec![1.0; 4],
+                        rows: 2,
+                        cols: 2,
+                    },
+                    centre_lat: lat,
+                    centre_lon: lon,
+                    gpu_normals_rg16: Vec::new(),
+                    gpu_normals_u32: Vec::new(),
+                    gpu_hm_f16: Vec::new(),
+                    gpu_hm_mips: Vec::new(),
+                    gpu_ao_u8: Vec::new(),
+                })
+            });
+        });
+        let mut tier = StreamingTier::new(tx, rx, 0.0, 0.0, 0.1);
+        let mut ask = |lat: f64| {
+            assert!(tier.needs_reload(lat, 11.0) && tier.try_trigger(lat, 11.0));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut data = None;
+            while tier.computing && std::time::Instant::now() < deadline {
+                data = tier.try_recv();
+                std::thread::yield_now();
+            }
+            assert!(!tier.computing, "no answer for lat {lat}");
+            assert!(
+                !tier.needs_reload(lat, 11.0),
+                "must not repeat the same request every frame"
+            );
+            data.is_some()
+        };
+
+        assert!(ask(47.5), "inside the coverage");
+        assert!(!ask(46.5), "outside the coverage");
+        assert!(ask(47.5), "back inside: detail loads again");
+
+        drop(tier);
+        worker.join().unwrap();
+    }
+
+    // base tier
+
+    #[test]
+    fn base_threshold_is_in_degrees_for_projected_tiles() {
+        // 8192 px at 10 m = 82 km window → a quarter of it (20 km) caps the 30 km preset.
+        let mut hm = proj_hm(1, 1);
+        (hm.rows, hm.cols) = (8192, 8192);
+        (hm.dx_meters, hm.dy_meters) = (10.0, 10.0);
+        let deg = base_drift_threshold_deg(&hm, 30_000.0);
+        assert!((deg - 20_480.0 / M_PER_DEG).abs() < 1e-12, "got {deg}");
+        // A window far larger than needed leaves the preset in charge.
+        (hm.dx_meters, hm.dy_meters) = (100.0, 100.0);
+        let deg = base_drift_threshold_deg(&hm, 30_000.0);
+        assert!((deg - 30_000.0 / M_PER_DEG).abs() < 1e-12, "got {deg}");
+    }
+
+    #[test]
+    fn single_geographic_base_window_gets_real_units() {
+        // What `extract_window` returns for a geographic tile: degrees in dx_meters.
+        let deg_per_px = 0.001;
+        let mut win = proj_hm(20, 20);
+        win.crs_proj4 = "+proj=longlat +datum=WGS84 +no_defs".to_string();
+        (win.dx_meters, win.dy_meters) = (deg_per_px, deg_per_px);
+        (win.crs_origin_x, win.crs_origin_y) = (10.99, 47.01);
+
+        let hm = merge_base_windows(vec![win], true, (47.0, 11.0), (0.01, 0.01)).unwrap();
+        assert_eq!((hm.dx_deg, hm.dy_deg), (deg_per_px, deg_per_px));
+        assert!((hm.dy_meters - deg_per_px * M_PER_DEG).abs() < 1e-6);
+        assert!(merge_base_windows(vec![], true, (47.0, 11.0), (0.01, 0.01)).is_none());
     }
 }
