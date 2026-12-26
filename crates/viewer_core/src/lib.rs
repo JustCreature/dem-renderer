@@ -11,6 +11,7 @@ pub mod camera;
 pub mod consts;
 pub mod geo;
 pub mod hud;
+pub mod layers;
 pub mod platform;
 pub mod scene_build;
 pub mod tiers;
@@ -21,6 +22,7 @@ pub mod platform_native;
 
 pub use app::{InitialView, PreparedScene, TierSetup, ViewerCore, ViewerSettings};
 pub use hud::HudRenderer;
+pub use layers::{LayerState, LayerStatus, PhotoMode, PhotoStatus};
 pub use platform::{Spawner, TileSource};
 pub use tiers::BevBaseState;
 

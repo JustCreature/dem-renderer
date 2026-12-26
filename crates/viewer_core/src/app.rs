@@ -26,6 +26,7 @@ use crate::camera::FlyCamera;
 use crate::consts::M_PER_DEG;
 use crate::geo::{latlon_to_tile_metres, sun_position};
 use crate::hud::HudRenderer;
+use crate::layers::PhotoMode;
 use crate::platform::{Spawner, TileSource};
 use crate::scene_build::{INIT_SIM_DAY, INIT_SIM_HOUR, compute_ao_cropped};
 use crate::tiers::{
@@ -159,10 +160,6 @@ pub struct ViewerCore {
     close_tier_disabled: bool,
     fine_disabled_by_oom: bool,
     align_mode_viz: bool, // V key: show all 3 tiers as separate colored surfaces
-    /// T key: drape the streamed orthophoto albedo over the terrain. Harmless
-    /// when no ortho window is loaded — the shader skips draping while both
-    /// ortho extents are 0.
-    ortho_enabled: bool,
     /// When to try again after a frame that could not be shown (`None` = last one was).
     redraw_retry_at: Option<Instant>,
     // Injected spawner — retained so a base-tier reload can respawn the shadow
@@ -332,7 +329,6 @@ impl ViewerCore {
             close_tier_disabled: false,
             fine_disabled_by_oom: false,
             align_mode_viz: false,
-            ortho_enabled: true,
             redraw_retry_at: None,
             spawner,
         }
@@ -379,8 +375,8 @@ impl ViewerCore {
     /// the active tier set instead of letting the next allocation panic.
     ///
     /// Step-down order:
-    ///  0. Ortho albedo windows — cosmetic only, cheapest quality loss; both
-    ///     textures reclaimed via `set_ortho_*_inactive`.
+    ///  0. Ortho albedo windows — cosmetic only, cheapest quality loss; unloaded
+    ///     like with the U key, which can also load them again later.
     ///  1. Fine tier — disabled, GPU memory reclaimed via `set_hm1m_inactive`.
     ///  2. Close tier — disabled, GPU memory reclaimed via `set_hm5m_inactive`.
     ///  3. If all already disabled and we still OOM, give up — the base tier
@@ -399,13 +395,11 @@ impl ViewerCore {
         // Step 0: drop both ortho albedo windows — terrain geometry is intact,
         // the shader falls back to the procedural ramp.
         if let Some(ref mut bev_base) = self.bev_base
-            && (bev_base.color_fine.is_some() || bev_base.color_close.is_some())
+            && bev_base.has_photo()
+            && bev_base.photo_mode().is_loaded()
         {
-            eprintln!("[OOM #{count}] disabling ortho albedo windows — freeing both RGBA textures");
-            scene.set_ortho_fine_inactive();
-            scene.set_ortho_close_inactive();
-            bev_base.color_fine = None;
-            bev_base.color_close = None;
+            eprintln!("[OOM #{count}] unloading ortho albedo windows — freeing both RGBA textures");
+            bev_base.set_photo_mode(PhotoMode::Unloaded, scene);
             return;
         }
 
@@ -874,30 +868,31 @@ impl ApplicationHandler for ViewerCore {
                     }
 
                     // ── 1 m fine tier ──
-                    if let Some(ref mut fine) = bev_base.fine {
-                        if let Some(data) = fine.try_recv() {
-                            let (origin_x, origin_y, extent_x, extent_y, rot_rad) =
-                                cross_crs_world_origin_and_extent(&data.hm, &self.hm);
-                            self.scene.as_mut().unwrap().upload_hm1m(
-                                origin_x,
-                                origin_y,
-                                rot_rad,
-                                extent_x,
-                                extent_y,
-                                &data.hm,
-                                &data.gpu_normals_rg16,
-                                &data.shadow,
-                            );
-                            println!(
-                                "1m tier updated: {}×{} at {:.1}m/px",
-                                data.hm.cols, data.hm.rows, data.hm.dx_meters
-                            );
-                        }
-                        if detail_allowed && !fine.computing {
-                            let (lat, lon) = cam_wgs84(self.camera.pos, &self.hm);
-                            if fine.needs_reload(lat, lon) && fine.try_trigger(lat, lon) {
-                                println!("1m reload triggered at lat={lat:.4} lon={lon:.4}");
-                            }
+                    if let Some(data) = bev_base.recv_fine() {
+                        let (origin_x, origin_y, extent_x, extent_y, rot_rad) =
+                            cross_crs_world_origin_and_extent(&data.hm, &self.hm);
+                        self.scene.as_mut().unwrap().upload_hm1m(
+                            origin_x,
+                            origin_y,
+                            rot_rad,
+                            extent_x,
+                            extent_y,
+                            &data.hm,
+                            &data.gpu_normals_rg16,
+                            &data.shadow,
+                        );
+                        println!(
+                            "1m tier updated: {}×{} at {:.1}m/px",
+                            data.hm.cols, data.hm.rows, data.hm.dx_meters
+                        );
+                    }
+                    if let Some(ref mut fine) = bev_base.fine
+                        && detail_allowed
+                        && !fine.computing
+                    {
+                        let (lat, lon) = cam_wgs84(self.camera.pos, &self.hm);
+                        if fine.needs_reload(lat, lon) && fine.try_trigger(lat, lon) {
+                            println!("1m reload triggered at lat={lat:.4} lon={lon:.4}");
                         }
                     }
 
@@ -905,68 +900,8 @@ impl ApplicationHandler for ViewerCore {
                     // Same drift/trigger discipline as the height tiers; the
                     // upload is a texture write (+ reallocation only on size
                     // change), so the main-thread cost matches the other tiers.
-                    if let Some(ref mut cf) = bev_base.color_fine {
-                        if let Some(data) = cf.try_recv() {
-                            let (ox, oy, ex, ey, rot) =
-                                cross_crs_world_origin_and_extent(&data.window.georef, &self.hm);
-                            self.scene.as_mut().unwrap().upload_ortho_fine(
-                                ox,
-                                oy,
-                                rot,
-                                ex,
-                                ey,
-                                data.window.georef.cols as u32,
-                                data.window.georef.rows as u32,
-                                &data.window.rgba,
-                                &data.mips,
-                            );
-                            println!(
-                                "ortho fine updated: {}×{} at {:.1}m/px",
-                                data.window.georef.cols,
-                                data.window.georef.rows,
-                                data.window.georef.dx_meters
-                            );
-                        }
-                        if detail_allowed && !cf.computing {
-                            let (lat, lon) = cam_wgs84(self.camera.pos, &self.hm);
-                            if cf.needs_reload(lat, lon) && cf.try_trigger(lat, lon) {
-                                println!(
-                                    "ortho fine reload triggered at lat={lat:.4} lon={lon:.4}"
-                                );
-                            }
-                        }
-                    }
-                    if let Some(ref mut cc) = bev_base.color_close {
-                        if let Some(data) = cc.try_recv() {
-                            let (ox, oy, ex, ey, rot) =
-                                cross_crs_world_origin_and_extent(&data.window.georef, &self.hm);
-                            self.scene.as_mut().unwrap().upload_ortho_close(
-                                ox,
-                                oy,
-                                rot,
-                                ex,
-                                ey,
-                                data.window.georef.cols as u32,
-                                data.window.georef.rows as u32,
-                                &data.window.rgba,
-                                &data.mips,
-                            );
-                            println!(
-                                "ortho close updated: {}×{} at {:.1}m/px",
-                                data.window.georef.cols,
-                                data.window.georef.rows,
-                                data.window.georef.dx_meters
-                            );
-                        }
-                        if detail_allowed && !cc.computing {
-                            let (lat, lon) = cam_wgs84(self.camera.pos, &self.hm);
-                            if cc.needs_reload(lat, lon) && cc.try_trigger(lat, lon) {
-                                println!(
-                                    "ortho close reload triggered at lat={lat:.4} lon={lon:.4}"
-                                );
-                            }
-                        }
-                    }
+                    let camera = detail_allowed.then(|| cam_wgs84(self.camera.pos, &self.hm));
+                    bev_base.stream_photo(self.scene.as_mut().unwrap(), &self.hm, camera);
                 }
 
                 let surface: &wgpu::Surface =
@@ -1006,7 +941,10 @@ impl ApplicationHandler for ViewerCore {
                     self.lod_mode,
                     self.smooth_radius_m,
                     self.align_mode_viz as u32,
-                    self.ortho_enabled as u32,
+                    self.bev_base
+                        .as_ref()
+                        .is_some_and(|b| b.photo_mode() == PhotoMode::Shown)
+                        as u32,
                 );
                 let output_buf: &wgpu::Buffer = scene.get_output_buffer();
 
@@ -1049,6 +987,10 @@ impl ApplicationHandler for ViewerCore {
                         self.vat_mode,
                         self.lod_mode,
                         self.smooth_radius_m,
+                        self.bev_base
+                            .as_ref()
+                            .map(|b| b.layer_status(scene))
+                            .unwrap_or_default(),
                     );
                 }
 
@@ -1141,14 +1083,34 @@ impl ApplicationHandler for ViewerCore {
                         self.smooth_radius_m = presets[(cur + 1) % presets.len()];
                         return;
                     }
-                    // Toggle the streamed orthophoto albedo drape. The shader
-                    // falls back to the procedural elevation ramp when off.
-                    if kc == KeyCode::KeyT && event.state == winit::event::ElementState::Pressed {
-                        self.ortho_enabled = !self.ortho_enabled;
-                        eprintln!(
-                            "ortho albedo: {}",
-                            if self.ortho_enabled { "on" } else { "off" }
-                        );
+                    // Orthophoto: T shows or hides it, U frees its memory or loads it again.
+                    // Without it the shader falls back to the procedural elevation ramp.
+                    // Repeats are ignored: a held key would load and free it in a loop.
+                    if (kc == KeyCode::KeyT || kc == KeyCode::KeyU)
+                        && event.state == winit::event::ElementState::Pressed
+                    {
+                        if !event.repeat
+                            && let (Some(bev_base), Some(scene)) =
+                                (&mut self.bev_base, &mut self.scene)
+                            && bev_base.has_photo()
+                        {
+                            let mode = if kc == KeyCode::KeyT {
+                                bev_base.photo_mode().toggle_shown()
+                            } else {
+                                bev_base.photo_mode().toggle_loaded()
+                            };
+                            bev_base.set_photo_mode(mode, scene);
+                            eprintln!("orthophoto: {mode:?}");
+                        }
+                        return;
+                    }
+                    // Trees and buildings: reloads the fine tier with or without them.
+                    if kc == KeyCode::KeyG && event.state == winit::event::ElementState::Pressed {
+                        if !event.repeat
+                            && let Some(on) = self.bev_base.as_mut().and_then(|b| b.toggle_trees())
+                        {
+                            eprintln!("trees and buildings: {}", if on { "on" } else { "off" });
+                        }
                         return;
                     }
                     // Debug: force close + fine tier reloads on the next frame.

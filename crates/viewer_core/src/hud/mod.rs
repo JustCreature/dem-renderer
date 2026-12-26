@@ -1,3 +1,11 @@
+use crate::layers::LayerStatus;
+
+// Settings panel (top right): text rows of a fixed height inside a dark box.
+const SETTINGS_ROW_H: f32 = 20.0;
+const SETTINGS_TEXT_TOP: f32 = 10.0;
+/// AO, shadows, fog, quality, LOD, smoothing; the layers of the view come on top.
+const SETTINGS_BASE_ROWS: usize = 6;
+
 struct HudBackground {
     pipeline: wgpu::RenderPipeline,
     vertex_buf: wgpu::Buffer,
@@ -35,6 +43,7 @@ pub struct HudRenderer {
     sun_indicator: SunIndicator,
     width: u32,
     height: u32,
+    settings_rows: usize,
     sim_day: i32,
     sim_hour: f32,
 }
@@ -134,8 +143,8 @@ impl HudBackground {
         }
     }
 
-    pub fn update_size(&self, queue: &wgpu::Queue, width: u32, height: u32) {
-        let vetices = build_vertices(width, height);
+    pub fn update_size(&self, queue: &wgpu::Queue, width: u32, height: u32, settings_rows: usize) {
+        let vetices = build_vertices(width, height, settings_rows);
         queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&vetices));
         queue.write_buffer(
             &self.uniform_buf,
@@ -152,9 +161,10 @@ impl HudBackground {
     }
 }
 
-fn build_vertices(width: u32, height: u32) -> [f32; 36] {
+fn build_vertices(width: u32, height: u32, settings_rows: usize) -> [f32; 36] {
     let h = height as f32;
     let w = width as f32;
+    let settings_bottom = SETTINGS_TEXT_TOP + settings_rows as f32 * SETTINGS_ROW_H + 6.0;
     [
         //For the fps box (x0=4, y0=4, x1=180, y1=36):
         // triangle 1
@@ -186,21 +196,21 @@ fn build_vertices(width: u32, height: u32) -> [f32; 36] {
         h - 4.0, // (x1, y1)
         0.0,
         h - 4.0, // (x0, y1)
-        //For the settings box (x0=width-296, y0=4, x1=width-4, y1=136):
+        //For the settings box (x0=width-296, y0=4, x1=width-4, y1=settings_bottom):
         // triangle 1
         w - 296.0,
         4.0, // (x0, y0)
         w - 4.0,
         4.0, // (x1, y0)
         w - 4.0,
-        136.0, // (x1, y1)
+        settings_bottom, // (x1, y1)
         // triangle 2
         w - 296.0,
         4.0,
         w - 4.0,
-        136.0,
+        settings_bottom,
         w - 296.0,
-        136.0,
+        settings_bottom,
     ]
 }
 
@@ -523,7 +533,11 @@ impl HudRenderer {
         );
         let mut settings_buffer: glyphon::Buffer =
             glyphon::Buffer::new(&mut font_system, glyphon::Metrics::new(18.0, 20.0));
-        settings_buffer.set_size(&mut font_system, Some(292.0), Some(100.0));
+        settings_buffer.set_size(
+            &mut font_system,
+            Some(292.0),
+            Some(SETTINGS_BASE_ROWS as f32 * SETTINGS_ROW_H),
+        );
         settings_buffer.set_text(
             &mut font_system,
             "AO: Off          (Press / to change)\nShadows: On      (Press . to toggle)\nFog: On          (Press , to toggle)\nQuality: High    (Press ; to change)\nLOD: Mid         (Press ' to change)",
@@ -545,7 +559,7 @@ impl HudRenderer {
         let time_current_buf = make_current_label(&mut font_system, "10:00");
         let hud_bg: HudBackground = HudBackground::new(device, format);
         // Vertex buffer is created without data; write it now before first draw.
-        hud_bg.update_size(queue, width, height);
+        hud_bg.update_size(queue, width, height, SETTINGS_BASE_ROWS);
         let mut sun_indicator = SunIndicator::new(device, format);
         // Write initial vertex + uniform data (requires queue, done here after construction)
         sun_indicator.update(queue, width, height, 172, 10.0);
@@ -575,6 +589,7 @@ impl HudRenderer {
             sun_indicator,
             width,
             height,
+            settings_rows: SETTINGS_BASE_ROWS,
             sim_day: 172,
             sim_hour: 10.0,
         }
@@ -587,7 +602,8 @@ impl HudRenderer {
             .set_size(&mut self.font_system, Some(width as f32), Some(40.0));
         self.oom_buffer
             .set_size(&mut self.font_system, Some(width as f32), Some(40.0));
-        self.hud_bg.update_size(queue, width, height);
+        self.hud_bg
+            .update_size(queue, width, height, self.settings_rows);
         self.sun_indicator
             .update(queue, width, height, self.sim_day, self.sim_hour);
     }
@@ -637,6 +653,7 @@ impl HudRenderer {
         vat_mode: u32,
         lod_mode: u32,
         smooth_radius_m: f32,
+        layers: LayerStatus,
     ) {
         self.sim_day = sim_day;
         self.sim_hour = sim_hour;
@@ -705,10 +722,26 @@ impl HudRenderer {
         } else {
             format!("Smooth: {:.0}m    (Press B to change)", smooth_radius_m)
         };
-        let settings_text = format!(
+        let mut settings_text = format!(
             "{}\n{}\n{}\n{}\n{}\n{}",
             ao_label, shadows_label, fog_label, vat_label, lod_label, smooth_label
         );
+        let layer_rows = layers.panel_rows();
+        for row in &layer_rows {
+            settings_text.push('\n');
+            settings_text.push_str(row);
+        }
+        let rows = SETTINGS_BASE_ROWS + layer_rows.len();
+        if rows != self.settings_rows {
+            self.settings_rows = rows;
+            self.settings_buffer.set_size(
+                &mut self.font_system,
+                Some(292.0),
+                Some(rows as f32 * SETTINGS_ROW_H),
+            );
+            self.hud_bg
+                .update_size(queue, self.width, self.height, rows);
+        }
         self.settings_buffer.set_text(
             &mut self.font_system,
             &settings_text,
@@ -771,7 +804,7 @@ impl HudRenderer {
                     glyphon::TextArea {
                         buffer: &self.settings_buffer,
                         left: w as f32 - 298.0,
-                        top: 10.0,
+                        top: SETTINGS_TEXT_TOP,
                         scale: 1.0,
                         bounds: glyphon::TextBounds {
                             left: 0,

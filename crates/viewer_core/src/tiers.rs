@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use dem_io::{Heightmap, crop, stitch_windows, stitch_windows_geographic};
@@ -8,6 +9,7 @@ use render_gpu::VramClass;
 
 use crate::consts::{GPU_SAFE_PX, M_PER_DEG};
 use crate::geo::sun_position;
+use crate::layers::{LayerState, LayerStatus, PhotoMode, PhotoStatus};
 use crate::platform::{Spawner, TileSource};
 use crate::scene_build::{INIT_SIM_DAY, INIT_SIM_HOUR, compute_ao_cropped};
 use crate::tile_index::{TileIndex, tiles_overlapping_wgs84};
@@ -119,6 +121,8 @@ pub struct TierData {
     pub shadow: ShadowMask,
     pub centre_lat: f64,
     pub centre_lon: f64,
+    /// Fine tier: the surface model was on when this window was read.
+    pub with_trees: bool,
     /// Rg16Snorm bytes (4 bytes/pixel): normal texture for 5m/1m tiers.
     pub gpu_normals_rg16: Vec<u8>,
     /// u32-packed normal bytes (4 bytes/pixel): storage buffer for base tier.
@@ -506,6 +510,18 @@ pub struct BevBaseState {
     /// is configured or its file is missing.
     pub color_fine: Option<StreamingTier<ColorData>>,
     pub color_close: Option<StreamingTier<ColorData>>,
+    photo_mode: PhotoMode,
+    /// `None` when there is no surface model, or no fine tier to put it on.
+    trees: Option<TreeSwitch>,
+}
+
+/// Trees and buildings are part of the fine tier's heights, not a layer of their own, so
+/// switching them means reading the window again. They take no extra GPU memory.
+struct TreeSwitch {
+    /// Shared with the fine worker, which looks at it before each window.
+    wanted: Arc<AtomicBool>,
+    /// What the window on screen was read with.
+    shown: bool,
 }
 
 impl BevBaseState {
@@ -600,6 +616,7 @@ impl BevBaseState {
                     shadow,
                     centre_lat: lat,
                     centre_lon: lon,
+                    with_trees: false,
                     gpu_normals_rg16: vec![],
                     gpu_normals_u32,
                     gpu_hm_f16,
@@ -650,6 +667,7 @@ impl BevBaseState {
                     shadow,
                     centre_lat: lat,
                     centre_lon: lon,
+                    with_trees: false,
                     gpu_normals_rg16,
                     gpu_normals_u32: vec![],
                     gpu_hm_f16: vec![],
@@ -714,6 +732,7 @@ impl BevBaseState {
         // degradation path). None of the launcher presets currently set it to
         // zero — even Low loads a tiny 1 km fine window — but we keep the gate
         // so a future preset (or a hand-edited config) can opt out cleanly.
+        let trees_wanted = Arc::new(AtomicBool::new(true));
         let fine = if fine_index.is_empty() || fine_radius_m <= 0.0 {
             if fine_radius_m <= 0.0 {
                 eprintln!("[tier] fine tier disabled (radius = 0)");
@@ -726,6 +745,7 @@ impl BevBaseState {
             let surface_idx = Arc::clone(&surface_index);
             let lat_rad_1m = lat_rad;
             let recent_5m_w = recent_5m_fine;
+            let trees_wanted = Arc::clone(&trees_wanted);
             let ts_fine = Arc::clone(tile_source);
             spawner.spawn(Box::new(move || {
                 serve_requests(&hm1m_worker_rx, &hm1m_worker_tx, |lat, lon| {
@@ -756,7 +776,13 @@ impl BevBaseState {
                     // DTM wherever surface tiles cover this window. Normals,
                     // shadows and the bicubic march then all see the composite,
                     // so the canopy gets geometry and self-shadowing for free.
-                    for &si in &tiles_overlapping_wgs84(&surface_idx, lat, lon, fine_radius_m) {
+                    let with_trees = trees_wanted.load(Ordering::Relaxed);
+                    let surface_tiles = if with_trees {
+                        tiles_overlapping_wgs84(&surface_idx, lat, lon, fine_radius_m)
+                    } else {
+                        vec![]
+                    };
+                    for si in surface_tiles {
                         let e = &surface_idx[si];
                         let Ok((set, snt)) = dem_io::crs::from_wgs84(lat, lon, &e.crs_proj4) else {
                             continue;
@@ -780,6 +806,7 @@ impl BevBaseState {
                         shadow,
                         centre_lat: lat,
                         centre_lon: lon,
+                        with_trees,
                         gpu_normals_rg16,
                         gpu_normals_u32: vec![],
                         gpu_hm_f16: vec![],
@@ -828,6 +855,11 @@ impl BevBaseState {
             )
         };
 
+        let trees = (fine.is_some() && !surface_index.is_empty()).then_some(TreeSwitch {
+            wanted: trees_wanted,
+            shown: false,
+        });
+
         BevBaseState {
             base: StreamingTier::new(base_tx, base_rx, cam_lat, cam_lon, base_drift_deg),
             close: StreamingTier::new(
@@ -840,7 +872,142 @@ impl BevBaseState {
             fine,
             color_fine,
             color_close,
+            photo_mode: PhotoMode::Shown,
+            trees,
         }
+    }
+
+    pub fn has_photo(&self) -> bool {
+        self.color_fine.is_some() || self.color_close.is_some()
+    }
+
+    pub fn photo_mode(&self) -> PhotoMode {
+        self.photo_mode
+    }
+
+    /// Switch the orthophoto. Unloading frees both textures at once; loading starts with
+    /// the next `stream_photo`.
+    pub fn set_photo_mode(&mut self, mode: PhotoMode, scene: &mut GpuScene) {
+        let was_loaded = self.photo_mode.is_loaded();
+        self.photo_mode = mode;
+        if was_loaded && !mode.is_loaded() {
+            scene.set_ortho_fine_inactive();
+            scene.set_ortho_close_inactive();
+        } else if !was_loaded && mode.is_loaded() {
+            for tier in [&mut self.color_fine, &mut self.color_close] {
+                tier.iter_mut().for_each(StreamingTier::invalidate);
+            }
+        }
+    }
+
+    /// Upload finished photo windows and request new ones once the camera has moved far
+    /// enough. `camera` is its `(lat, lon)`, or `None` while it flies too fast for detail.
+    pub fn stream_photo(
+        &mut self,
+        scene: &mut GpuScene,
+        base_hm: &Heightmap,
+        camera: Option<(f64, f64)>,
+    ) {
+        let loaded = self.photo_mode.is_loaded();
+        for (tier, label) in [
+            (&mut self.color_fine, "fine"),
+            (&mut self.color_close, "close"),
+        ] {
+            let Some(tier) = tier else { continue };
+            // A window that was still being read when the photo got unloaded is dropped
+            // here; uploading it would allocate the texture again.
+            if let Some(data) = tier.try_recv()
+                && loaded
+            {
+                let georef = &data.window.georef;
+                let (ox, oy, ex, ey, rot) = cross_crs_world_origin_and_extent(georef, base_hm);
+                let upload = if label == "fine" {
+                    GpuScene::upload_ortho_fine
+                } else {
+                    GpuScene::upload_ortho_close
+                };
+                upload(
+                    scene,
+                    ox,
+                    oy,
+                    rot,
+                    ex,
+                    ey,
+                    georef.cols as u32,
+                    georef.rows as u32,
+                    &data.window.rgba,
+                    &data.mips,
+                );
+                println!(
+                    "ortho {label} updated: {}×{} at {:.1}m/px",
+                    georef.cols, georef.rows, georef.dx_meters
+                );
+            }
+            if let Some((lat, lon)) = camera
+                && loaded
+                && !tier.computing
+                && tier.needs_reload(lat, lon)
+                && tier.try_trigger(lat, lon)
+            {
+                println!("ortho {label} reload triggered at lat={lat:.4} lon={lon:.4}");
+            }
+        }
+    }
+
+    /// Switch trees and buildings. The current window stays on screen until the new one
+    /// is there. Returns the new setting, or `None` when this view has no surface model.
+    pub fn toggle_trees(&mut self) -> Option<bool> {
+        let (fine, trees) = (self.fine.as_mut()?, self.trees.as_ref()?);
+        let on = !trees.wanted.fetch_xor(true, Ordering::Relaxed);
+        // `recv_fine` checks a window that is being read right now.
+        if !fine.computing {
+            fine.invalidate();
+        }
+        Some(on)
+    }
+
+    /// Poll the fine tier. A window that was read before the last switch of the trees is
+    /// still returned, but another one is requested right away.
+    pub fn recv_fine(&mut self) -> Option<TierData> {
+        let fine = self.fine.as_mut()?;
+        let data = fine.try_recv()?;
+        if let Some(trees) = &mut self.trees {
+            trees.shown = data.with_trees;
+            if trees.shown != trees.wanted.load(Ordering::Relaxed) {
+                fine.invalidate();
+            }
+        }
+        Some(data)
+    }
+
+    pub fn layer_status(&self, scene: &GpuScene) -> LayerStatus {
+        let photo = self.has_photo().then(|| {
+            let vram_bytes = scene.ortho_vram_bytes();
+            let reading = [&self.color_fine, &self.color_close]
+                .into_iter()
+                .flatten()
+                .any(|tier| tier.computing);
+            let state = match self.photo_mode {
+                PhotoMode::Shown if reading && vram_bytes < 1024 => LayerState::Loading,
+                PhotoMode::Shown => LayerState::On,
+                PhotoMode::Hidden | PhotoMode::Unloaded => LayerState::Off,
+            };
+            PhotoStatus {
+                state,
+                loaded: self.photo_mode.is_loaded(),
+                vram_bytes,
+            }
+        });
+        let trees = self.fine.as_ref().zip(self.trees.as_ref());
+        let trees = trees.map(|(fine, trees)| {
+            let wanted = trees.wanted.load(Ordering::Relaxed);
+            match wanted {
+                _ if fine.computing && trees.shown != wanted => LayerState::Loading,
+                true => LayerState::On,
+                false => LayerState::Off,
+            }
+        });
+        LayerStatus { photo, trees }
     }
 }
 
@@ -1300,6 +1467,7 @@ mod tests {
                 },
                 centre_lat: 47.5,
                 centre_lon: 11.5,
+                with_trees: false,
                 gpu_normals_rg16: Vec::new(),
                 gpu_normals_u32: Vec::new(),
                 gpu_hm_f16: Vec::new(),
@@ -1337,6 +1505,7 @@ mod tests {
                     },
                     centre_lat: lat,
                     centre_lon: lon,
+                    with_trees: false,
                     gpu_normals_rg16: Vec::new(),
                     gpu_normals_u32: Vec::new(),
                     gpu_hm_f16: Vec::new(),
@@ -1399,6 +1568,325 @@ mod tests {
         assert_eq!((hm.dx_deg, hm.dy_deg), (deg_per_px, deg_per_px));
         assert!((hm.dy_meters - deg_per_px * M_PER_DEG).abs() < 1e-6);
         assert!(merge_base_windows(vec![], true, (47.0, 11.0), (0.01, 0.01)).is_none());
+    }
+
+    // layer switches
+
+    const LAEA: &str = "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 \
+                        +ellps=GRS80 +units=m +no_defs";
+    const GROUND: f32 = 500.0;
+    const TREETOP: f32 = 520.0;
+
+    fn laea_window((e, n): (f64, f64), radius_m: f64, dx: f64, elevation: f32) -> Heightmap {
+        let size = (2.0 * radius_m / dx) as usize;
+        let mut hm = proj_hm(size, size);
+        hm.data.fill(elevation);
+        (hm.dx_meters, hm.dy_meters) = (dx, dx);
+        (hm.crs_origin_x, hm.crs_origin_y) = (e - radius_m, n + radius_m);
+        hm.crs_proj4 = LAEA.to_string();
+        hm
+    }
+
+    /// Flat ground, a surface model 20 m above it and a red photo. Reads wait while the
+    /// test holds their gate.
+    #[derive(Clone, Default)]
+    struct FakeTiles {
+        gate: Arc<std::sync::Mutex<()>>,
+        surface_gate: Arc<std::sync::Mutex<()>>,
+        surface_reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TileSource for FakeTiles {
+        fn read_window(
+            &self,
+            key: &std::path::Path,
+            centre: (f64, f64),
+            radius_m: f64,
+            _ifd: usize,
+        ) -> Result<Heightmap, String> {
+            // The fine worker reads the ground first and the surface model after it.
+            let elevation = if key.ends_with("surface") {
+                self.surface_reads.fetch_add(1, Ordering::SeqCst);
+                drop(self.surface_gate.lock().unwrap());
+                TREETOP
+            } else {
+                drop(self.gate.lock().unwrap());
+                GROUND
+            };
+            Ok(laea_window(centre, radius_m, 2.0, elevation))
+        }
+        fn read_full(&self, _: &std::path::Path) -> Result<Heightmap, String> {
+            Err("not used".to_string())
+        }
+        fn tile_centre_crs(&self, _: &std::path::Path) -> Result<(f64, f64), String> {
+            Err("not used".to_string())
+        }
+        fn ifd_scales(&self, _: &std::path::Path) -> Result<Vec<f64>, String> {
+            Err("not used".to_string())
+        }
+        fn read_color_window(
+            &self,
+            _: &std::path::Path,
+            _: Option<&std::path::Path>,
+            centre: (f64, f64),
+            radius_m: f64,
+            _: usize,
+            _: Option<usize>,
+        ) -> Result<dem_io::ColorWindow, String> {
+            drop(self.gate.lock().unwrap());
+            let mut georef = laea_window(centre, radius_m, 2.0, 0.0);
+            georef.data = vec![];
+            let rgba = [200, 30, 30, 0].repeat(georef.rows * georef.cols);
+            Ok(dem_io::ColorWindow { rgba, georef })
+        }
+    }
+
+    struct Threads;
+    impl Spawner for Threads {
+        fn spawn(&self, job: Box<dyn FnOnce() + Send + 'static>) {
+            std::thread::spawn(job);
+        }
+    }
+
+    /// The streaming state over `FakeTiles`, driven the way the frame loop does it.
+    struct Layers {
+        state: BevBaseState,
+        scene: GpuScene,
+        base: Arc<Heightmap>,
+        tiles: FakeTiles,
+        /// Highest point of the last fine window: ground or treetops.
+        fine_top: f32,
+    }
+
+    const CAMERA: (f64, f64) = (47.16, 11.86);
+
+    impl Layers {
+        /// `None` without a GPU adapter, where `GpuContext::new` panics.
+        fn new() -> Option<Self> {
+            let ctx = std::panic::catch_unwind(render_gpu::GpuContext::new).ok()?;
+            let centre = dem_io::crs::from_wgs84(CAMERA.0, CAMERA.1, LAEA).unwrap();
+            let base = Arc::new(laea_window(centre, 2_000.0, 30.0, GROUND));
+            let cells = base.rows * base.cols;
+            let shadow = ShadowMask {
+                data: vec![1.0; cells],
+                rows: base.rows,
+                cols: base.cols,
+            };
+            let normals = terrain::compute_normals_vector_par(&base);
+            let mut scene = GpuScene::new(ctx, &base, &normals, &shadow, &vec![1.0; cells], 64, 64);
+
+            let index = |name: &str| {
+                Arc::new(vec![crate::tile_index::TileEntry {
+                    path: name.into(),
+                    ifd: 0,
+                    crs_proj4: LAEA.to_string(),
+                    lat_min: 47.0,
+                    lat_max: 48.0,
+                    lon_min: 11.0,
+                    lon_max: 12.0,
+                }])
+            };
+            let tiles = FakeTiles::default();
+            let source: Arc<dyn TileSource> = Arc::new(tiles.clone());
+            let state = BevBaseState::new(
+                index("ground"),
+                index("ground"),
+                index("ground"),
+                index("surface"),
+                index("photo"),
+                Arc::new(vec![]),
+                CAMERA.0,
+                CAMERA.1,
+                (CAMERA.0 as f32).to_radians(),
+                TierRadii {
+                    base_radius_m: 2_000.0,
+                    base_drift_m: 1_000.0,
+                    close_radius_m: 400.0,
+                    close_drift_m: 100.0,
+                    fine_radius_m: 200.0,
+                    fine_drift_m: 50.0,
+                },
+                OrthoRadii {
+                    fine_radius_m: 200.0,
+                    fine_min_scale_m: 1.0,
+                    fine_drift_m: 50.0,
+                    close_radius_m: 400.0,
+                    close_min_scale_m: 1.0,
+                    close_drift_m: 100.0,
+                },
+                &base,
+                &mut scene,
+                &source,
+                &Threads,
+            );
+            Some(Layers {
+                state,
+                scene,
+                base,
+                tiles,
+                fine_top: 0.0,
+            })
+        }
+
+        fn frame(&mut self) {
+            if let Some(data) = self.state.recv_fine() {
+                self.fine_top = data.hm.data.iter().copied().fold(f32::MIN, f32::max);
+            }
+            let fine = self.state.fine.as_mut().unwrap();
+            if !fine.computing && fine.needs_reload(CAMERA.0, CAMERA.1) {
+                fine.try_trigger(CAMERA.0, CAMERA.1);
+            }
+            self.state
+                .stream_photo(&mut self.scene, &self.base, Some(CAMERA));
+        }
+
+        /// Run frames until no window is being read any more.
+        fn settle(&mut self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                self.frame();
+                let busy = self.state.fine.as_ref().unwrap().computing
+                    || self.state.color_fine.as_ref().unwrap().computing
+                    || self.state.color_close.as_ref().unwrap().computing;
+                if !busy {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "a tier got stuck");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        fn status(&self) -> LayerStatus {
+            self.state.layer_status(&self.scene)
+        }
+    }
+
+    #[test]
+    fn hiding_the_photo_keeps_its_memory_and_unloading_frees_it() {
+        let Some(mut t) = Layers::new() else {
+            eprintln!("no GPU adapter — skipping");
+            return;
+        };
+        t.frame();
+        assert_eq!(t.status().photo.unwrap().state, LayerState::Loading);
+        t.settle();
+        // 200² and 400² px, RGBA, plus a third for the mips.
+        let loaded = t.scene.ortho_vram_bytes();
+        assert!(loaded > (200 * 200 + 400 * 400) * 4, "got {loaded}");
+        assert_eq!(t.status().photo.unwrap().state, LayerState::On);
+
+        t.state.set_photo_mode(PhotoMode::Hidden, &mut t.scene);
+        t.settle();
+        assert_eq!(t.scene.ortho_vram_bytes(), loaded);
+        assert_eq!(t.status().photo.unwrap().state, LayerState::Off);
+
+        t.state.set_photo_mode(PhotoMode::Unloaded, &mut t.scene);
+        t.settle();
+        assert_eq!(t.scene.ortho_vram_bytes(), 8, "two 1×1 placeholders");
+        assert!(!t.status().photo.unwrap().loaded);
+
+        t.state.set_photo_mode(PhotoMode::Shown, &mut t.scene);
+        t.settle();
+        assert_eq!(t.scene.ortho_vram_bytes(), loaded);
+    }
+
+    #[test]
+    fn photo_unloaded_while_it_is_being_read_stays_unloaded() {
+        let Some(mut t) = Layers::new() else {
+            eprintln!("no GPU adapter — skipping");
+            return;
+        };
+        let gate = Arc::clone(&t.tiles.gate);
+        let reading = gate.lock().unwrap();
+        t.frame();
+        assert!(t.state.color_fine.as_ref().unwrap().computing);
+        t.state.set_photo_mode(PhotoMode::Unloaded, &mut t.scene);
+        drop(reading);
+        t.settle();
+        assert_eq!(t.scene.ortho_vram_bytes(), 8);
+    }
+
+    #[test]
+    fn trees_switch_off_and_on_again() {
+        let Some(mut t) = Layers::new() else {
+            eprintln!("no GPU adapter — skipping");
+            return;
+        };
+        t.settle();
+        assert_eq!(
+            (t.fine_top, t.status().trees),
+            (TREETOP, Some(LayerState::On))
+        );
+
+        assert_eq!(t.state.toggle_trees(), Some(false));
+        t.frame();
+        assert_eq!(t.status().trees, Some(LayerState::Loading));
+        t.settle();
+        assert_eq!(
+            (t.fine_top, t.status().trees),
+            (GROUND, Some(LayerState::Off))
+        );
+
+        assert_eq!(t.state.toggle_trees(), Some(true));
+        t.settle();
+        assert_eq!(
+            (t.fine_top, t.status().trees),
+            (TREETOP, Some(LayerState::On))
+        );
+    }
+
+    #[test]
+    fn window_read_with_the_old_tree_setting_is_replaced() {
+        let Some(mut t) = Layers::new() else {
+            eprintln!("no GPU adapter — skipping");
+            return;
+        };
+        // Switch off once the worker is past the check and reads the surface model.
+        let gate = Arc::clone(&t.tiles.surface_gate);
+        let reading = gate.lock().unwrap();
+        t.frame();
+        while t.tiles.surface_reads.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(t.state.toggle_trees(), Some(false));
+        drop(reading);
+        t.settle();
+        assert_eq!(
+            (t.fine_top, t.status().trees),
+            (GROUND, Some(LayerState::Off))
+        );
+    }
+
+    #[test]
+    fn trees_switched_while_a_window_is_being_read_end_up_as_chosen() {
+        let Some(mut t) = Layers::new() else {
+            eprintln!("no GPU adapter — skipping");
+            return;
+        };
+        // Any number of presses during one read; the last one counts.
+        for presses in 1..=4 {
+            let gate = Arc::clone(&t.tiles.gate);
+            let reading = gate.lock().unwrap();
+            t.state.fine.as_mut().unwrap().invalidate();
+            t.frame();
+            let mut on = true;
+            for _ in 0..presses {
+                on = t.state.toggle_trees().unwrap();
+                t.frame();
+            }
+            drop(reading);
+            t.settle();
+            let (top, state) = if on {
+                (TREETOP, LayerState::On)
+            } else {
+                (GROUND, LayerState::Off)
+            };
+            assert_eq!(
+                (t.fine_top, t.status().trees),
+                (top, Some(state)),
+                "{presses}"
+            );
+        }
     }
 
     /// Offscreen end-to-end render of the DSM + ortho pipeline against the real

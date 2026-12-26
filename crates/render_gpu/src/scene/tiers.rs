@@ -472,6 +472,12 @@ impl GpuScene {
     }
 
     /// Disable the fine ortho window and eagerly free its texture.
+    /// GPU memory of both ortho albedo windows (a few bytes while they are inactive).
+    pub fn ortho_vram_bytes(&self) -> u64 {
+        vram::texture_bytes_of(&self._ortho_fine_tex)
+            + vram::texture_bytes_of(&self._ortho_close_tex)
+    }
+
     /// See `set_hm5m_inactive` for the mechanism.
     pub fn set_ortho_fine_inactive(&mut self) {
         if self.ortho_fine_cols == 0 && self.ortho_fine_rows == 0 && self.ortho_fine_extent_x == 0.0
