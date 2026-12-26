@@ -648,16 +648,13 @@ dependencies = [
 name = "dem_renderer"
 version = "0.2.3"
 dependencies = [
- "bytemuck",
  "dem_io",
  "dirs",
  "egui",
  "egui-wgpu",
  "egui-winit",
- "glyphon",
  "image",
  "profiling 0.1.0",
- "rayon",
  "render_gpu",
  "rfd",
  "serde",
@@ -665,6 +662,7 @@ dependencies = [
  "terrain",
  "toml 1.1.2+spec-1.1.0",
  "ureq",
+ "viewer_core",
  "wgpu",
  "winit",
  "winres",
@@ -3632,6 +3630,7 @@ dependencies = [
  "dem_io",
  "glyphon",
  "half",
+ "image",
  "rayon",
  "render_gpu",
  "terrain",

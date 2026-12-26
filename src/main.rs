@@ -38,7 +38,7 @@ use winit::window::WindowId;
 #[allow(clippy::large_enum_variant)]
 enum Phase {
     Launcher(launcher::LauncherApp),
-    Viewer(viewer::Viewer),
+    Viewer(viewer::ViewerCore),
 }
 
 struct App {
@@ -108,19 +108,22 @@ impl App {
                 } else {
                     None
                 };
-                let viewer = viewer::Viewer::from_launcher(
+                let viewer = viewer::from_launcher(
                     prepared,
                     window,
                     surface,
                     settings.tile_5m_path.as_path(),
                     demo_view.as_ref(),
-                    settings.vsync || self.vsync_override,
-                    settings.shadows_enabled,
-                    settings.fog_enabled,
-                    settings.vat_mode,
-                    settings.lod_mode,
-                    settings.ao_mode,
-                    settings.vram_budget,
+                    viewer_core::ViewerSettings {
+                        vsync: settings.vsync || self.vsync_override,
+                        ao_mode: settings.ao_mode,
+                        shadows_enabled: settings.shadows_enabled,
+                        fog_enabled: settings.fog_enabled,
+                        vat_mode: settings.vat_mode,
+                        lod_mode: settings.lod_mode,
+                        vram_class: settings.vram_budget.to_class(),
+                        initial_view: viewer_core::InitialView::default(),
+                    },
                 );
                 self.phase = Phase::Viewer(viewer);
                 // Drive resumed() manually so the surface and HUD are configured

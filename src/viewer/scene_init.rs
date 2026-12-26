@@ -1,41 +1,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use dem_io::{Heightmap, crop, extract_window, load_grid_from_paths};
+use dem_io::{extract_window, load_grid_from_paths};
 use render_gpu::{GpuContext, GpuScene};
-
-use super::geo::{latlon_to_tile_metres, sun_position};
-use super::tiers::{AO_RADIUS_M, cap_to_gpu_limit, select_ifd, tier_radii};
-use crate::consts::GPU_SAFE_PX;
-
-// Day 172 = June 21 (summer solstice). Must match sim_day / sim_hour in the Viewer init
-// and the initial shadow computed by prepare_scene — changing one without the others
-// produces a mismatch between the displayed sun and the shadow map at startup.
-pub(super) const INIT_SIM_DAY: i32 = 172;
-pub(super) const INIT_SIM_HOUR: f32 = 10.0; // 10:00 AM solar time
-
-/// Compute ambient occlusion for a 2×AO_RADIUS_M window centred on the camera,
-/// then splat the result back into a full-heightmap-sized buffer (1.0 fill outside
-/// the crop). This is ~27× faster than running AO over the entire heightmap.
-pub(super) fn compute_ao_cropped(hm: &Heightmap, cam_x: f64, cam_y: f64) -> Vec<f32> {
-    let cam_col = (cam_x / hm.dx_meters) as isize;
-    let cam_row = (cam_y / hm.dy_meters) as isize;
-    let radius_px = (AO_RADIUS_M / hm.dx_meters) as isize;
-    let row_start = (cam_row - radius_px).max(0) as usize;
-    let col_start = (cam_col - radius_px).max(0) as usize;
-    let crop_rows =
-        ((cam_row + radius_px).min(hm.rows as isize) - row_start as isize).max(0) as usize;
-    let crop_cols =
-        ((cam_col + radius_px).min(hm.cols as isize) - col_start as isize).max(0) as usize;
-    let cropped_hm = crop(hm, row_start, col_start, crop_rows, crop_cols);
-    let crop_ao = terrain::compute_ao_true_hemi(&cropped_hm, 16, 10.0f32.to_radians(), 200.0);
-    let mut ao = vec![1.0f32; hm.rows * hm.cols];
-    for r in 0..crop_rows {
-        let dst = (row_start + r) * hm.cols + col_start;
-        ao[dst..dst + crop_cols].copy_from_slice(&crop_ao[r * crop_cols..(r + 1) * crop_cols]);
-    }
-    ao
-}
+use viewer_core::consts::GPU_SAFE_PX;
+use viewer_core::{
+    INIT_SIM_DAY, INIT_SIM_HOUR, cap_to_gpu_limit, compute_ao_cropped, latlon_to_tile_metres,
+    select_ifd, sun_position, tier_radii,
+};
 
 /// Initial scene for demo mode: loads an N×M Copernicus grid from `demo_view.base_tile_paths`,
 /// then also builds the overview cache for each close tile so the close worker starts fast.
