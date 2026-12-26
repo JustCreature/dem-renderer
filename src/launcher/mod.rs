@@ -518,7 +518,7 @@ impl ApplicationHandler for LauncherApp {
                         .show(ctx, |ui| {
                             egui::Frame::NONE
                                 .fill(style::PANEL_BG)
-                                .stroke(egui::Stroke::new(1.0, style::PANEL_BORDER))
+                                .stroke(egui::Stroke::new(1.0_f32, style::PANEL_BORDER))
                                 .inner_margin(egui::Margin {
                                     left: 40,
                                     right: 40,
@@ -636,7 +636,7 @@ impl ApplicationHandler for LauncherApp {
                                                     p.clip_rect().left_top(),
                                                     p.clip_rect().right_top(),
                                                 ],
-                                                egui::Stroke::new(1.0, style::HAIRLINE),
+                                                egui::Stroke::new(1.0_f32, style::HAIRLINE),
                                             );
 
                                             // Main menu: Start and Exit live in the footer zone so

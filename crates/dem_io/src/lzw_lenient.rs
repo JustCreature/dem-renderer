@@ -533,7 +533,9 @@ mod tests {
             let mut buf = encode_predictor2_u32(&bits, cols, order);
             apply_inverse_predictor(&mut buf, cols, 2, SampleKind::F32, order).unwrap();
             let got: Vec<f32> = buf
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|b| SampleKind::F32.decode(b, order))
                 .collect();
             assert_eq!(got, elevations, "{order:?}");
