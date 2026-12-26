@@ -8,7 +8,8 @@ members = [
 ]
 # The browser PoC builds standalone from web/ under its own nightly toolchain and
 # `build-std` config (see web/.cargo/config.toml). Excluding it keeps native
-# `cargo build --workspace` / CI from ever compiling it for the host target.
+# `cargo build --workspace` from ever compiling it for the host target; CI builds it in
+# a job of its own.
 exclude = ["web"]
 resolver = "2"
 

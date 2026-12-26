@@ -80,6 +80,30 @@ jobs:
         name: ${{ matrix.artifact }}
         path: target/${{ matrix.target }}/release/${{ matrix.binary }}
 
+  # The browser build lives outside the workspace (its own nightly toolchain and
+  # build-std), so the jobs above never compile it and a change to a shared crate could
+  # break it unnoticed. The target is always wasm32, whatever the runner, so one leg is
+  # enough. Plain `cargo build` still links, which catches a missing threading export.
+  web:
+    name: wasm32-unknown-unknown
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install the toolchain from web/rust-toolchain.toml
+      run: rustup toolchain install
+
+    - name: Setup Rust cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: web
+
+    - name: Build
+      run: cargo build --locked
+
   # Source-based coverage runs on a single Linux x86 leg — the pure-logic tests
   # (viewer::geo / tiers / tile_index / config, plus the dem_io / terrain unit
   # tests) are platform-agnostic, so one leg is enough. Caveat: the NEON
