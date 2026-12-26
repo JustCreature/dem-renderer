@@ -648,16 +648,13 @@ dependencies = [
 name = "dem_renderer"
 version = "0.2.3"
 dependencies = [
- "bytemuck",
  "dem_io",
  "dirs",
  "egui",
  "egui-wgpu",
  "egui-winit",
- "glyphon",
  "image",
  "profiling 0.1.0",
- "rayon",
  "render_gpu",
  "rfd",
  "serde",
@@ -665,6 +662,7 @@ dependencies = [
  "terrain",
  "toml 1.1.2+spec-1.1.0",
  "ureq",
+ "viewer_core",
  "wgpu",
  "winit",
  "winres",
@@ -3623,6 +3621,23 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "viewer_core"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "dem_io",
+ "glyphon",
+ "half",
+ "image",
+ "rayon",
+ "render_gpu",
+ "terrain",
+ "web-time",
+ "wgpu",
+ "winit",
+]
 
 [[package]]
 name = "walkdir"

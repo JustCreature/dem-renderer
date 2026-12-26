@@ -23,7 +23,7 @@ pub fn show(ctx: &egui::Context, progress: &DownloadProgress) -> Option<Download
             egui::Frame::NONE
                 .fill(Color32::from_rgba_premultiplied(14, 14, 16, 210))
                 .stroke(Stroke::new(
-                    1.0,
+                    1.0_f32,
                     Color32::from_rgba_premultiplied(40, 40, 38, 60),
                 ))
                 .inner_margin(Margin {

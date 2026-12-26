@@ -47,7 +47,7 @@ fn texture_bytes_from_desc(desc: &wgpu::TextureDescriptor<'_>) -> u64 {
     total
 }
 
-fn texture_bytes_of(t: &wgpu::Texture) -> u64 {
+pub(crate) fn texture_bytes_of(t: &wgpu::Texture) -> u64 {
     let size = t.size();
     let bpp = format_bpp(t.format());
     let d = size.depth_or_array_layers as u64;

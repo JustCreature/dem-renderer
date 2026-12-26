@@ -20,6 +20,7 @@ xattr -cr /Applications/dem_renderer.app
 - **Built-in launcher** — egui-based UI for picking a DEM file, configuring render quality, choosing a VRAM budget preset (`Low` / `Mid` / `High`), and downloading the demo bundle; settings persist in `~/.config/dem_renderer/config.toml`
 - **Graceful OOM handling** — wgpu allocation failures are caught and the renderer steps the active preset down (fine tier first, then close) with a red HUD warning, instead of panicking
 - **Interactive fly-through** — WASD + mouse look, altitude control, 10× speed boost; tiles slide automatically as you move past the drift threshold
+- **Switchable layers** — in views with an orthophoto or a surface model: `T` hides or shows the photo, `U` frees its GPU memory or loads it again, `G` turns trees and buildings on or off
 - **Real sun position** — date/time-driven sun animation; shadows recomputed on-the-fly via DDA sweep as the sun moves
 - **Ambient occlusion** — true hemisphere AO (16-azimuth DDA), SSAO ×8/×16, and HBAO ×4/×8 modes, all toggleable at runtime
 - **Fog, quality, LOD, and bicubic smoothing controls** — togglable from keyboard or the launcher Settings screen

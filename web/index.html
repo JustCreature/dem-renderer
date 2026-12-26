@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DEM Renderer (web)</title>
+
+  <!-- Cross-origin isolation for SharedArrayBuffer. GitHub Pages cannot send COOP/COEP
+         headers, so this service worker re-injects them and reloads once. It also covers
+         local `trunk serve`. Must load before the wasm module. -->
+  <script src="coi-serviceworker.js"></script>
+
+  <!-- The wasm app. The initializer calls initThreadPool() once the module is ready.
+       data-wasm-opt="0" disables the wasm-opt pass: on a SharedArrayBuffer build (shared
+       memory + atomics + bulk-memory) it is slow and can mishandle the threaded module.
+       It is only a size optimization — re-enable later with the threads features on. -->
+  <link data-trunk rel="rust" data-initializer="initializer.js" data-wasm-opt="0" />
+  <link data-trunk rel="copy-file" href="coi-serviceworker.js" />
+
+  <style>
+    html,
+    body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #0a0d12;
+      color: #c9d1d9;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    #open {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      z-index: 1;
+      padding: 8px 14px;
+      font: inherit;
+      font-size: 13px;
+      color: #e6edf3;
+      background: #1b2330;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    #open:hover {
+      background: #232d3d;
+    }
+
+    #file {
+      display: none;
+    }
+
+    #hint {
+      position: fixed;
+      top: 48px;
+      left: 12px;
+      font-size: 13px;
+      opacity: 0.85;
+      pointer-events: none;
+    }
+
+    /* Render one pixel per CSS pixel and let the browser scale the result up to the
+       resolution of the screen: on a 2× display the raymarcher then draws a quarter of the
+       pixels. winit sizes the canvas backing store from its CSS *layout* box
+       (× devicePixelRatio), and CSS transforms don't change the layout box — so the canvas
+       is laid out smaller by the pixel ratio and visually scaled back to fill the page.
+       This is the main lever for fps: multiply --render-scale to go lighter, or set it
+       to 1 for native-resolution sharpness. */
+    canvas {
+      display: block;
+      width: calc(100vw / var(--render-scale, 1));
+      height: calc(100vh / var(--render-scale, 1));
+      transform: scale(var(--render-scale, 1));
+      transform-origin: top left;
+    }
+  </style>
+  <script>
+    // Also changes with the browser zoom and when the window moves to another screen;
+    // both fire `resize`.
+    const setRenderScale = () => document.documentElement.style.setProperty(
+      '--render-scale', Math.max(1, window.devicePixelRatio));
+    setRenderScale();
+    window.addEventListener('resize', setRenderScale);
+  </script>
+</head>
+
+<body>
+  <label id="open" for="file">Open GeoTIFF…</label>
+  <input id="file" type="file" accept=".tif,.tiff" />
+  <div id="hint">Pick a GeoTIFF (large tiles are auto-cropped). &nbsp; WASD move · Space/Alt
+    up-down · Shift boost · left-drag (or Q) look · +/− time · [ ] day · E HUD · / AO.</div>
+</body>
+
+</html>
